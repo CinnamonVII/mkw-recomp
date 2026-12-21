@@ -519,11 +519,24 @@ VkPipeline pipe_graphics(const VkPipeState *s, const VkPipeInfo **info, int asyn
     GKey k;
     gkey_fill(s, &k);
     uint64_t h = key_hash(&k, sizeof k);
-    plat_mutex_lock(&P.lock);
+    // Parallel chunk threads look up already-built pipelines concurrently: hold P.lock shared on hits
+    // (including GPL fast-linked entries that already have a usable handle) and only take it exclusively on a miss
+    // or while a pipeline is still pending without a fast link.
+    plat_mutex_lock_shared(&P.lock);
     Pipe *p = pipe_find(&k, sizeof k, h);
+    if (p && (!p->building || p->info.pipeline)) {
+        VkPipeline pipe = __atomic_load_n(&p->info.pipeline, __ATOMIC_RELAXED);
+        if (!p->building) pipe_hit_inc();
+        plat_mutex_unlock_shared(&P.lock);
+        if (info) *info = &p->info;
+        return pipe;
+    }
+    plat_mutex_unlock_shared(&P.lock);
+    plat_mutex_lock(&P.lock);
+    p = pipe_find(&k, sizeof k, h);
     int queued;
     if (p) {
-        if (!p->building) P.stats.hits++;
+        if (!p->building) pipe_hit_inc();
     } else {
         p = pipe_miss(s, &k, h, async, &queued);
         if (low && p && p->building) job_lower(p->job);   // behind the draws' own misses
@@ -1004,10 +1017,20 @@ VkPipeline vk_pipeline_compute_first(const GfxShader *cs, uint32_t first, const 
     if (!cs || !ensure_init()) return VK_NULL_HANDLE;
     CsKey k;
     uint64_t h = cs_key(&k, cs, first);
-    plat_mutex_lock(&P.lock);
+    plat_mutex_lock_shared(&P.lock);
     Pipe *p = pipe_find(&k, sizeof k, h);
     if (p) {
-        P.stats.hits++;
+        VkPipeline pipe = __atomic_load_n(&p->info.pipeline, __ATOMIC_RELAXED);
+        pipe_hit_inc();
+        plat_mutex_unlock_shared(&P.lock);
+        if (info) *info = &p->info;
+        return pipe;
+    }
+    plat_mutex_unlock_shared(&P.lock);
+    plat_mutex_lock(&P.lock);
+    p = pipe_find(&k, sizeof k, h);
+    if (p) {
+        pipe_hit_inc();
     } else {
         const char *why = NULL;
         Bindings B = {0};

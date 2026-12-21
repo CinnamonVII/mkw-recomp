@@ -89,10 +89,22 @@ static struct {
     uint64_t gen;   // vk_destroy_gen when the table was last emptied
     VkDescriptorPool *pools;
     int npools, cpools;
-    uint64_t hits, misses, flushes;
+    uint64_t misses, flushes;
     uint64_t epoch;   // emptyings since the start: a set kept from before another one is gone (vk_dcache_epoch)
     PlatMutex lock;
 } DCH = {.lock = PLAT_MUTEX_INIT};
+
+// Cache-line-striped hit counters: avoids bouncing DCH's read-mostly cache line across parallel chunk threads on every draw.
+#define DC_HIT_STRIPES 16u
+static _Alignas(64) struct { uint64_t v; } dc_hits[DC_HIT_STRIPES];
+static uint32_t dc_stripe_next;
+static _Thread_local uint32_t dc_stripe_id;
+
+static inline void dc_hit_inc(void) {
+    uint32_t id = dc_stripe_id;
+    if (!id) id = dc_stripe_id = (__atomic_fetch_add(&dc_stripe_next, 1, __ATOMIC_RELAXED) & (DC_HIT_STRIPES - 1)) + 1;
+    __atomic_fetch_add(&dc_hits[id - 1].v, 1, __ATOMIC_RELAXED);
+}
 
 typedef struct { VkDescriptorPool *pools; int n; } DcRetire;
 
@@ -130,7 +142,7 @@ static void dc_flush(uint64_t fence) {   // DCH.lock held
         DcRetire *r = malloc(sizeof *r);
         if (!r) rt_fatal("vk: out of memory (draw cache)");
         *r = (DcRetire){DCH.pools, DCH.npools};
-        vk_completion_add(fence, dc_retire, r);
+        vk_completion_add_post(fence, dc_retire, r);
         DCH.pools = NULL, DCH.npools = DCH.cpools = 0;
     }
     DCH.flushes++;
@@ -188,7 +200,7 @@ VkDescriptorSet vk_dcache_get(VkDescriptorSetLayout sl, const VkDescSlot *d, uin
         uint32_t k = (uint32_t)(h >> 16) & (DC_SLOTS - 1);
         for (; DCH.tab[k].set; k = (k + 1) & (DC_SLOTS - 1))
             if (DCH.tab[k].h == h && DCH.tab[k].sl == sl && DCH.tab[k].n == n && !memcmp(DCH.tab[k].d, d, n * sizeof *d)) {
-                __atomic_fetch_add(&DCH.hits, 1, __ATOMIC_RELAXED);
+                dc_hit_inc();
                 VkDescriptorSet set = DCH.tab[k].set;
                 plat_mutex_unlock_shared(&DCH.lock);
                 return set;
@@ -207,7 +219,7 @@ VkDescriptorSet vk_dcache_get(VkDescriptorSetLayout sl, const VkDescSlot *d, uin
     uint32_t k = (uint32_t)(h >> 16) & (DC_SLOTS - 1);
     for (; DCH.tab[k].set; k = (k + 1) & (DC_SLOTS - 1))
         if (DCH.tab[k].h == h && DCH.tab[k].sl == sl && DCH.tab[k].n == n && !memcmp(DCH.tab[k].d, d, n * sizeof *d)) {
-            __atomic_fetch_add(&DCH.hits, 1, __ATOMIC_RELAXED);
+            dc_hit_inc();
             VkDescriptorSet set = DCH.tab[k].set;
             plat_mutex_unlock(&DCH.lock);
             return set;
@@ -228,12 +240,12 @@ VkDescriptorSet vk_dcache_get(VkDescriptorSetLayout sl, const VkDescSlot *d, uin
 
 void vk_exec_draw_cache_log(void) {
     plat_mutex_lock(&DCH.lock);
-    uint64_t hits = __atomic_load_n(&DCH.hits, __ATOMIC_RELAXED);
+    uint64_t hits = 0;
+    for (uint32_t i = 0; i < DC_HIT_STRIPES; i++) hits += __atomic_exchange_n(&dc_hits[i].v, 0, __ATOMIC_RELAXED);
     uint64_t n = hits + DCH.misses;
     if (n) rt_log("perf: draw cache: %llu sets bound, %.1f %% found, %llu made, emptied %llu times, %u kept",
                   (unsigned long long)n, 100.0 * (double)hits / (double)n, (unsigned long long)DCH.misses,
                   (unsigned long long)DCH.flushes, DCH.used);
-    __atomic_store_n(&DCH.hits, 0, __ATOMIC_RELAXED);
     DCH.misses = DCH.flushes = 0;
     plat_mutex_unlock(&DCH.lock);
 }

@@ -23,7 +23,10 @@
 
 #define PAGE 0x1000ull
 #define FILL_PAGES 64     // a fault fills up to this many spilled pages from it on: readers go through a texture in order
-#define CHUNK_PAGES 512   // pages spilled per frz_lock hold: the game's faults wait no longer than that
+#define CHUNK_PAGES 64    // 256 KiB per frz_lock hold: 8x shorter than 2 MiB so concurrent game/replay faults do not stall behind pwrite
+#define SPILL_REG_SHIFT 21
+#define SPILL_REG_COUNT (RT_ADDRESS_LIMIT >> SPILL_REG_SHIFT)
+#define SPILL_MAX_STRIKES 4
 
 static int on = -1;
 static PlatFile *file;
@@ -34,6 +37,8 @@ static int64_t nspilled;    // frz_lock: pages spilled now
 static volatile int64_t counts[4];   // pages spilled, of them all zero, filled by an access, filled by a thaw
 static uint8_t buf[FILL_PAGES * PAGE];   // frz_lock
 static int64_t hold_max_ns;   // the longest frz_lock hold of a spill chunk since mem_spill_hold_max took it
+static uint32_t fill_ms[SPILL_REG_COUNT];       // last fill timestamp (| 1 when set; 0 never)
+static uint8_t fill_strikes[SPILL_REG_COUNT];   // saturating fill count per 2 MiB region
 
 // The file grows on the executable's volume, which can be the system disk with the game on another (#806: 1.8 GB free
 // on / with the game on an external drive, the desktop warning of 0 MiB): it stops growing while less than RESERVE
@@ -111,6 +116,47 @@ void mem_spill_fill_locked(uint64_t p, int why) {
     memset(trapped + p / PAGE, 0, n);
     nspilled -= (int64_t)n;
     plat_add64(&counts[why == 1 ? 2 : 3], (int64_t)n);
+    uint64_t last = p + n * PAGE - 1;
+    if (last >= RT_ADDRESS_LIMIT) last = RT_ADDRESS_LIMIT - 1;
+    uint32_t now = (uint32_t)plat_now_ms() | 1u;
+    for (uint64_t r = p >> SPILL_REG_SHIFT; r <= (last >> SPILL_REG_SHIFT); r++) {
+        __atomic_store_n(&fill_ms[r], now, __ATOMIC_RELAXED);
+        uint8_t s = __atomic_load_n(&fill_strikes[r], __ATOMIC_RELAXED);
+        if (s < SPILL_MAX_STRIKES) __atomic_store_n(&fill_strikes[r], (uint8_t)(s + 1), __ATOMIC_RELAXED);
+    }
+}
+
+uint32_t mem_spill_filled_info(uint64_t lo, uint64_t hi, uint32_t *strikes) {
+    if (lo >= hi || lo >= RT_ADDRESS_LIMIT) {
+        if (strikes) *strikes = 0;
+        return 0;
+    }
+    uint64_t last = (hi < RT_ADDRESS_LIMIT ? hi : RT_ADDRESS_LIMIT) - 1;
+    uint32_t best = 0, ms = 0;
+    for (uint64_t r = lo >> SPILL_REG_SHIFT; r <= (last >> SPILL_REG_SHIFT); r++) {
+        uint32_t t = __atomic_load_n(&fill_ms[r], __ATOMIC_RELAXED);
+        uint32_t s = __atomic_load_n(&fill_strikes[r], __ATOMIC_RELAXED);
+        if (s > ms) ms = s;
+        if (t && (!best || (int32_t)(t - best) > 0)) best = t;
+    }
+    if (strikes) *strikes = ms;
+    return best;
+}
+
+// Restores any spilled pages in [lo, hi) in contiguous FILL_PAGES chunks (releasing frz_lock between chunks)
+// before multi-threaded readers (e.g. texture upload deswizzle) touch them, avoiding concurrent SIGSEGV fault storms.
+void mem_spill_thaw(uint64_t lo, uint64_t hi) {
+    if (!__atomic_load_n(&nspilled, __ATOMIC_ACQUIRE) || !trapped || lo >= hi || lo >= RT_ADDRESS_LIMIT) return;
+    uint64_t end = hi < RT_ADDRESS_LIMIT ? hi : RT_ADDRESS_LIMIT;
+    uint64_t p = lo & ~(PAGE - 1);
+    end = (end + PAGE - 1) & ~(PAGE - 1);
+    if (end > RT_ADDRESS_LIMIT) end = RT_ADDRESS_LIMIT;
+    for (uint64_t a = p; a < end; a += PAGE) {
+        if (__atomic_load_n(&trapped[a / PAGE], __ATOMIC_RELAXED) != 4) continue;
+        plat_mutex_lock(&frz_lock);
+        if (trapped[a / PAGE] == 4) mem_spill_fill_locked(a, 2);
+        plat_mutex_unlock(&frz_lock);
+    }
 }
 
 static int zero_page(const uint8_t *q) {

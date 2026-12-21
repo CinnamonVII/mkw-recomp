@@ -681,6 +681,19 @@ VkResult vma_image(VkCtx *c, const VkImageCreateInfo *ci, const VmaAllocationCre
         if (vmaCreateImage(c->vma, ci, &pa, img, alloc, NULL) == VK_SUCCESS) return VK_SUCCESS;
     }
     tl_place = TEX_PLACE_DEFAULT;
+    // Without a custom texture pool, VMA 3.4.0's AllocateMemoryOfType falls back to dedicated per-image vkAllocateMemory
+    // whenever the driver hints prefersDedicatedAllocation or heapBudget.usage >= heapBudget.budget (freeMemory == 0),
+    // stalling vk replay for 5+ ms on small textures despite free space in existing blocks. Pinning to the preferred
+    // type with NEVER_ALLOCATE_BIT tries existing blocks of that type first (never spilling into a host-visible block)
+    // and falls back to normal vmaCreateImage when a new block or dedicated allocation is genuinely needed.
+    if (!pool && !ai->pool &&
+        !(ai->flags & (VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT | VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT)) &&
+        vmaFindMemoryTypeIndexForImageInfo(c->vma, ci, ai, &type) == VK_SUCCESS) {
+        VmaAllocationCreateInfo pa = *ai;
+        pa.flags |= VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
+        pa.memoryTypeBits = 1u << type;
+        if (vmaCreateImage(c->vma, ci, &pa, img, alloc, NULL) == VK_SUCCESS) return VK_SUCCESS;
+    }
     return vmaCreateImage(c->vma, ci, ai, img, alloc, NULL);
 }
 
@@ -734,6 +747,28 @@ static int image_format(const tex_t *t, const TexKey *k, TexVkFormat *f) {
     return tex_vk_format(k->d.format, f);
 }
 
+static int bc1_on_val = -1;
+int vk_tex_astc_bc1_on(void) {
+    int v = __atomic_load_n(&bc1_on_val, __ATOMIC_RELAXED);
+    if (v < 0) {
+        v = !cfg_get("MKW_ASTC_BC1") || !*cfg_get("MKW_ASTC_BC1") || atoi(cfg_get("MKW_ASTC_BC1"));
+        __atomic_store_n(&bc1_on_val, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+int vk_tex_astc_is_bc1(const void *mem, uint64_t size, int bw, int bh) {
+    return astc_opaque(mem, size) || astc_alpha_one(mem, size, bw, bh);
+}
+
+static _Thread_local struct { const void *mem; uint64_t size; int valid, bc1; } bc1_hint;
+
+void vk_tex_set_bc1_hint(const void *mem, uint64_t size, int is_bc1) {
+    bc1_hint.mem = mem, bc1_hint.size = size, bc1_hint.valid = 1, bc1_hint.bc1 = is_bc1 != 0;
+}
+
+void vk_tex_clear_bc1_hint(void) { bc1_hint.valid = 0; }
+
 static Tex *create_tex_(const tex_t *t, const TexKey *k, int defer_init) {
     static volatile int32_t n_unmapped, n_unsupported, n_unbound;
     VkCtx *c = vk_ctx();
@@ -758,21 +793,26 @@ static Tex *create_tex_(const tex_t *t, const TexKey *k, int defer_init) {
     // MiB less of textures (lb0a-lb1b), the 1920x1080 scene 17.6-18.3 -> 15.7 ms on a GTX 1050 Ti (wbc*, wms*), the
     // image 0.0039 -> 0.0063 from the game's (bca5), no GPU fault at the default 768 MiB of tiles. run-race41 hung
     // the GPU with it and MKW_SPARSE_MIB=1024 (31/10/2026).
-    static int bc1_on = -1;
-    if (bc1_on < 0) bc1_on = !cfg_get("MKW_ASTC_BC1") || !*cfg_get("MKW_ASTC_BC1") || atoi(cfg_get("MKW_ASTC_BC1"));
+    int bc1_on = vk_tex_astc_bc1_on();
     if (f.astc_bc7 && bc1_on) {
         // why an image stays BC7, counted (bc1-t, 08/11/2026: texture memory as without BC1)
         static volatile int32_t why[6], alpha_one;   // BC1, 4096 or more, no CPU storage, GPU-only, sparse, alpha
         static volatile int64_t alpha_ns;            // the decodes' time (the replay thread's, at image creation)
-        uint64_t ta = tt_begin();
         int w = d->width >= 4096 || d->height >= 4096 ? 1 : !t->mem ? 2 : nvn_gpu_only(k->addr) ? 3
-              : d->flags & NVN_TEXTURE_FLAGS_SPARSE ? 4 : !astc_opaque(t->mem, t->L.size) ? 5 : 0;
-        int bw = 0, bh = 0;
-        uint64_t t0 = plat_now_ns();
-        if (w == 5 && nvn_fmt_bpb(d->format, &bw, &bh) && astc_alpha_one(t->mem, t->L.size, bw, bh))
-            plat_inc32(&alpha_one), w = 0;   // alpha modes, alpha 1 decoded: BC1 too (bca1: 553 of the 728)
-        tt_end(TT_ALPHA, ta);
-        __atomic_add_fetch(&alpha_ns, (int64_t)(plat_now_ns() - t0), __ATOMIC_RELAXED);
+              : d->flags & NVN_TEXTURE_FLAGS_SPARSE ? 4 : -1;
+        if (w < 0 && bc1_hint.valid && bc1_hint.mem == t->mem && bc1_hint.size == t->L.size) {
+            w = bc1_hint.bc1 ? 0 : 5;
+            bc1_hint.valid = 0;
+        } else if (w < 0) {
+            uint64_t ta = tt_begin();
+            w = !astc_opaque(t->mem, t->L.size) ? 5 : 0;
+            int bw = 0, bh = 0;
+            uint64_t t0 = plat_now_ns();
+            if (w == 5 && nvn_fmt_bpb(d->format, &bw, &bh) && astc_alpha_one(t->mem, t->L.size, bw, bh))
+                plat_inc32(&alpha_one), w = 0;   // alpha modes, alpha 1 decoded: BC1 too (bca1: 553 of the 728)
+            tt_end(TT_ALPHA, ta);
+            __atomic_add_fetch(&alpha_ns, (int64_t)(plat_now_ns() - t0), __ATOMIC_RELAXED);
+        }
         if (!w) {
             f.astc_bc7 = 2;
             f.vk = f.astc_srgb ? VK_FORMAT_BC1_RGB_SRGB_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK;

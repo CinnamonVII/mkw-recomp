@@ -182,7 +182,8 @@ typedef uint64_t VkSampler;
 typedef int PlatMutex;
 typedef struct { uint32_t tag; } view_t;
 typedef struct { uint8_t mirrored, gpu_owned; uint64_t addr; } VkTexImage;
-typedef struct { void *mem; struct { uint64_t size; } L; } tex_t;
+typedef struct { uint32_t width, height, target, format, flags; } nvn_texdesc;
+typedef struct { void *mem; nvn_texdesc d; struct { uint64_t size; } L; } tex_t;
 typedef struct Tex {
     VkTexImage pub;
     tex_t t;
@@ -239,6 +240,26 @@ static Tex *slot_resolve(TexSlot *s, view_t *view, int *has_view) {
     *view = s->v, *has_view = s->has_view;
     return &e_main;
 }
+typedef struct { int astc_bc7; } TexVkFormat;
+typedef struct { uint64_t addr; nvn_texdesc d; } TexKey;
+typedef struct { int dummy; } nvn_hmap;
+static nvn_hmap by_key, by_addr;
+enum { NVN_TEXTURE_TARGET_BUFFER = 8, NVN_TEXTURE_FLAGS_SPARSE = 1 << 5 };
+static int vk_tex_astc_bc1_on(void) { return 0; }
+static int vk_tex_batch_eligible(const Tex *e) { (void)e; return 0; }
+static void vk_tex_upload_batch(Tex **es, int n) { (void)es, (void)n; }
+static int tex_vk_format(int fmt, TexVkFormat *f) { (void)fmt; memset(f, 0, sizeof *f); return 0; }
+static int nvn_fmt_bpb(int fmt, int *bw, int *bh) { (void)fmt; *bw = *bh = 1; return 0; }
+static int nvn_gpu_only(uint64_t a) { (void)a; return 0; }
+static void make_key(const tex_t *t, TexKey *k) { (void)t; memset(k, 0, sizeof *k); }
+static void *nvn_hm_get(const nvn_hmap *m, const void *k) { (void)m, (void)k; return NULL; }
+static void mem_spill_thaw(uint64_t a, uint64_t b) { (void)a, (void)b; }
+static int vk_tex_astc_is_bc1(const void *m, uint64_t n, int bw, int bh) { (void)m, (void)n, (void)bw, (void)bh; return 0; }
+static void tex_par_for(uint32_t n, void (*fn)(void *, uint32_t), void *ctx) {
+    for (uint32_t i = 0; i < n; i++) fn(ctx, i);
+}
+static void vk_tex_set_bc1_hint(const void *m, uint64_t n, int b) { (void)m, (void)n, (void)b; }
+static void vk_tex_clear_bc1_hint(void) {}
 static int n_batch_snap, batch_ch[8];
 static void vk_mem_changed_snap_batch(const uint64_t *addrs, const uint64_t *sizes, const uint32_t *sinces,
                                       uint32_t ep, int n, uint32_t *now, int8_t *ch) {
@@ -365,6 +386,7 @@ def rw_exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
         + srccut.function(SOURCE, "void vk_texture_register(")
         + srccut.function(SOURCE, "int vk_texture_by_id_shared(")
         + srccut.function(SOURCE, "const VkTexImage *vk_texture_by_id(")
+        + srccut.between(SOURCE, "typedef struct { const void *mem; uint64_t size;", "// Batched precheck")
         + srccut.function(SOURCE, "uint32_t vk_texture_precheck_batch(")
         + srccut.function(SOURCE, "const VkTexImage *vk_texture_by_id_locked(")
         + srccut.function(SOURCE, "int vk_sampler_by_id_shared(")

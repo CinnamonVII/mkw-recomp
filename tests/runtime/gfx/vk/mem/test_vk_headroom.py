@@ -50,6 +50,10 @@ static struct {
     volatile int64_t types, made, other; VmaAllocation anchor[64];
 } H;
 static int shadow_live;
+static float fake_used_mb = 4000.0f, fake_total_mb = 16384.0f;
+static void plat_mem_info(float *used_mb, float *total_mb, float *proc_mb) {
+    *used_mb = fake_used_mb, *total_mb = fake_total_mb, *proc_mb = 2000.0f;
+}
 static VmaBudget budget[VK_MAX_MEMORY_HEAPS];
 static int has_room_in_block;   // the next allocation lands in an existing block
 static int freed, allocs;
@@ -109,6 +113,30 @@ int main(void) {
     budget[0].usage = 6500 * MIB;
     top_up(&c, 0);
     printf("full anchor %d allocs %d\n", H.anchor[0] ? H.anchor[0]->id : 0, allocs);
+
+    // Integrated GPU: when device-local heap 0 is tight, drop spare host-visible anchor even though heap 2 has room
+    c.props.deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    budget[0].usage = 1000 * MIB;
+    budget[2].usage = 2000 * MIB;
+    has_room_in_block = 0;
+    top_up(&c, 2);
+    printf("uma_ok anchor %d allocs %d\n", H.anchor[2] ? H.anchor[2]->id : 0, allocs);
+    budget[0].usage = 6500 * MIB;
+    top_up(&c, 2);
+    printf("uma_tight anchor %d allocs %d\n", H.anchor[2] ? H.anchor[2]->id : 0, allocs);
+    // Device-local type 0 on iGPU follows its own heap budget even when tight check is evaluated
+    budget[0].usage = 6000 * MIB;   // 6000 + 512 <= 8000*85/100 (6800): room() allows device-local
+    budget[0].budget = 8000 * MIB;
+    printf("uma_dl_room %d\n", room(&c, 0, 256 * MIB));
+    budget[0].usage = 6500 * MIB;   // 6500 + 512 > 6800: own heap budget refuses it
+    printf("uma_dl_full %d\n", room(&c, 0, 256 * MIB));
+    // Low system RAM (< 2048 MiB available) on iGPU refuses both device-local and host-visible spare blocks
+    budget[0].usage = 1000 * MIB;
+    fake_used_mb = 14800.0f;   // 1584 MiB available
+    printf("uma_ram_low %d %d\n", room(&c, 0, 256 * MIB), room(&c, 2, 256 * MIB));
+    // Discrete GPU ignores system RAM headroom
+    c.props.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    printf("dgpu_ram_low %d\n", room(&c, 0, 256 * MIB));
     return 0;
 }
 """
@@ -134,4 +162,8 @@ def test_top_up_keeps_one_anchor_per_type(out: list[str]) -> None:
     assert out[5:7] == ["free 1", "room anchor 0"]
     assert out[7] == "new anchor 2 size 128"
     assert out[8:10] == ["free 2", "next anchor 3"]
-    assert out[10:] == ["free 3", "full anchor 0 allocs 3"]
+    assert out[10:12] == ["free 3", "full anchor 0 allocs 3"]
+    assert out[12] == "uma_ok anchor 4 allocs 4"
+    assert out[13:15] == ["free 4", "uma_tight anchor 0 allocs 4"]
+    assert out[15:17] == ["uma_dl_room 1", "uma_dl_full 0"]
+    assert out[17:19] == ["uma_ram_low 0 0", "dgpu_ram_low 1"]

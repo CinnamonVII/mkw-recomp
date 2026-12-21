@@ -266,6 +266,35 @@ typedef struct ViewNode { struct ViewNode *next; ViewKey k; VkImageView view; } 
 static nvn_hmap view_of;                 // ViewKey -> VkImageView
 static nvn_hmap views_by_image;          // VkImage -> its first ViewNode
 static PlatMutex view_lock = PLAT_MUTEX_INIT;   // view_of / views_by_image only (not tex_lock / slots_lock)
+static uint32_t view_epoch = 1;                 // bumped under exclusive view_lock whenever views are removed
+#define VIEW_TLS_N 128
+typedef struct { ViewKey k; VkImageView view; uint32_t epoch; } ViewTlsEnt;
+static _Thread_local ViewTlsEnt view_tls[VIEW_TLS_N];
+
+static inline uint32_t view_key_slot(const ViewKey *k) {
+    uint64_t h = (uint64_t)(uintptr_t)k->image * 0x9E3779B97F4A7C15ull ^
+                 ((uint64_t)(uint32_t)k->format << 32 | (uint32_t)k->type) ^
+                 ((uint64_t)k->aspect << 48 | (uint64_t)k->level0 << 40 | (uint64_t)k->levels << 32 |
+                  (uint64_t)k->layer0 << 16 | k->layers) ^ ((uint64_t)k->swz * 0xBF58476D1CE4E5B9ull);
+    return (uint32_t)((h ^ (h >> 32)) & (VIEW_TLS_N - 1));
+}
+
+// Lock-free per-thread TLS cache, falling back to a shared read lock on view_lock before taking it exclusively.
+static VkImageView view_lookup_fast(const ViewKey *k, ViewTlsEnt **ent_out) {
+    uint32_t ep = __atomic_load_n(&view_epoch, __ATOMIC_ACQUIRE);
+    ViewTlsEnt *e = &view_tls[view_key_slot(k)];
+    if (e->epoch == ep && e->view && !memcmp(&e->k, k, sizeof *k)) return e->view;
+    plat_mutex_lock_shared(&view_lock);
+    ep = __atomic_load_n(&view_epoch, __ATOMIC_ACQUIRE);
+    VkImageView found = view_of.klen ? (VkImageView)nvn_hm_get(&view_of, k) : VK_NULL_HANDLE;
+    plat_mutex_unlock_shared(&view_lock);
+    if (found) {
+        *e = (ViewTlsEnt){*k, found, ep};
+        return found;
+    }
+    *ent_out = e;
+    return VK_NULL_HANDLE;
+}
 
 // An image view of a registered texture for a shader resource of type `rtype` (GfxShaderRes.type); VK_NULL_HANDLE when
 // the image cannot serve it (the caller binds a stand-in). Takes view_lock for the tables.
@@ -380,10 +409,14 @@ static VkImageView get_view(VkExec *ex, const VkTexImage *img, const view_t *v, 
         warn_once(W_LISTED_R32, "a storage view of a listed image (format %d) wants R32_UINT texels: its own format is used",
                   (int)img->format);
     ViewKey k = {img->image, vf, vt, aspect, l0, nl, y0, ny, swz};
+    ViewTlsEnt *ent = NULL;
+    VkImageView found = view_lookup_fast(&k, &ent);
+    if (found) return found;
     plat_mutex_lock(&view_lock);
     if (!view_of.klen) nvn_hm_init(&view_of, sizeof(ViewKey)), nvn_hm_init(&views_by_image, sizeof(VkImage));
-    VkImageView found = (VkImageView)nvn_hm_get(&view_of, &k);
+    found = (VkImageView)nvn_hm_get(&view_of, &k);
     if (found) {
+        *ent = (ViewTlsEnt){k, found, __atomic_load_n(&view_epoch, __ATOMIC_RELAXED)};
         plat_mutex_unlock(&view_lock);
         return found;
     }
@@ -411,6 +444,7 @@ static VkImageView get_view(VkExec *ex, const VkTexImage *img, const view_t *v, 
     *n = (ViewNode){nvn_hm_get(&views_by_image, &img->image), k, view};
     nvn_hm_put(&views_by_image, &img->image, n);
     nvn_hm_put(&view_of, &k, (void *)view);
+    *ent = (ViewTlsEnt){k, view, __atomic_load_n(&view_epoch, __ATOMIC_RELAXED)};
     plat_mutex_unlock(&view_lock);
     return view;
 }
@@ -423,9 +457,12 @@ VkImageView vk_exec_target_view(const VkTexImage *img, VkFormat format, VkImageV
                                 uint32_t level, uint32_t base, uint32_t layers, int blocks) {
     if (!blocks) format = vk_texture_view_format(img, format);
     ViewKey k = {img->image, format, type, aspect, level, 1, base, layers, blocks ? 0xfffffffeu : 0xffffffffu};
+    ViewTlsEnt *ent = NULL;
+    VkImageView view = view_lookup_fast(&k, &ent);
+    if (view) return view;
     plat_mutex_lock(&view_lock);
     if (!view_of.klen) nvn_hm_init(&view_of, sizeof(ViewKey)), nvn_hm_init(&views_by_image, sizeof(VkImage));
-    VkImageView view = (VkImageView)nvn_hm_get(&view_of, &k);
+    view = (VkImageView)nvn_hm_get(&view_of, &k);
     if (!view) {
         VkImageViewCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img->image,
                                     .viewType = type, .format = format, .subresourceRange = {aspect, level, 1, base, layers}};
@@ -442,6 +479,7 @@ VkImageView vk_exec_target_view(const VkTexImage *img, VkFormat format, VkImageV
         nvn_hm_put(&views_by_image, &img->image, n);
         nvn_hm_put(&view_of, &k, (void *)view);
     }
+    *ent = (ViewTlsEnt){k, view, __atomic_load_n(&view_epoch, __ATOMIC_RELAXED)};
     plat_mutex_unlock(&view_lock);
     return view;
 }
@@ -454,13 +492,16 @@ void vk_exec_image_gone(VkImage image) {
         plat_mutex_unlock(&view_lock);
         return;
     }
+    int removed = 0;
     for (ViewNode *n = nvn_hm_del(&views_by_image, &image), *next; n; n = next) {
         next = n->next;
         nvn_hm_del(&view_of, &n->k);
         vk_bl_view_gone(n->view);   // MKW_BINDLESS: its index in the global set, once the GPU is done
         vk_defer_view(n->view);
         free(n);
+        removed = 1;
     }
+    if (removed) __atomic_add_fetch(&view_epoch, 1, __ATOMIC_RELEASE);
     plat_mutex_unlock(&view_lock);
 }
 

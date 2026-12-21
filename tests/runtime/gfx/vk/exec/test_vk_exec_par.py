@@ -108,3 +108,10 @@ def test_bound_texture_slots_are_noted(exe: Path) -> None:
 def test_precheck_checks_new_unchecked_slots_once_per_call(exe: Path) -> None:
     # 1 and 3 checked (2 was already), one lock; a call with nothing new takes none; then 5 (6 was already)
     assert out(exe, "pre") == ["check 0x1", "check 0x3", "locks 1 n_pre 2", "check 0x5", "locks 2 n_pre 3"]
+
+
+def test_par_defaults_head_and_cost() -> None:
+    setup = srccut.function(SOURCE, "static void setup(")
+    assert "P.head_draws = e ? atoi(e) : 64;" in setup
+    assert 'P.cost = rt_knob("REPLAY_PAR_COST", P.threads >= 3 ? "1" : "0");' in setup
+    assert setup.index("P.threads = e ? atoi(e)") < setup.index("P.cost = rt_knob(")

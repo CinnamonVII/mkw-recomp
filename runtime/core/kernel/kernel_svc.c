@@ -9,16 +9,21 @@
 #include "platform/platform.h"
 
 // ---- synchronization objects
-static int sig_obj(uint32_t h, int *bad) {   // 1 = signaled (holding G)
+static int sig_obj(uint32_t h, int *bad, void **obj) {   // 1 = signaled (holding G)
     unsigned i = h - 0x1000;
+    if (obj) *obj = NULL;
     if (h == H_CUR_THREAD) return 0;
     if (i == 0 || i >= MAX_H) {
         *bad = 1;
         return 0;
     }
     switch (g_h[i].type) {
-    case O_THREAD: return ((RtThread *)g_h[i].obj)->exited;
-    case O_EVENT_R: return ((Event *)g_h[i].obj)->signaled;
+    case O_THREAD:
+        if (obj) *obj = g_h[i].obj;
+        return ((RtThread *)g_h[i].obj)->exited;
+    case O_EVENT_R:
+        if (obj) *obj = g_h[i].obj;
+        return ((Event *)g_h[i].obj)->signaled;
     default: *bad = 1; return 0;
     }
 }
@@ -418,7 +423,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
             if (r == R_BAD_HANDLE) rt_log("kernel: event svc %#x: invalid handle %#x", imm, h);
         } else if (imm == 0x11) {
             e->signaled = 1;
-            wake_sync_waiters();
+            wake_sync_waiters(e);
         } else if (imm == 0x17 && !e->signaled) {
             r = R_BAD_STATE;
         } else {
@@ -451,7 +456,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
             }
             int bad = 0;
             for (int i = 0; i < n && idx < 0; i++)
-                if (sig_obj(hs[i], &bad)) idx = i;
+                if (sig_obj(hs[i], &bad, &t->wsync[i])) idx = i;
             if (bad) {
                 r = R_BAD_HANDLE;
                 break;
@@ -475,6 +480,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
                 }
             }
             t->wobj = n ? hs[0] | (uint64_t)n << 32 : 0;
+            t->nwsync = n;
             g_sync_blocks++;
             if (block(t, W_SYNC, left) == R_TIMEOUT) {
                 r = R_TIMEOUT;

@@ -24,6 +24,7 @@
 
 #define HR_PERIOD_MS 500
 #define HR_SMALL_HEAP (1ull << 30)   // VMA_SMALL_HEAP_MAX_SIZE: smaller heaps use blocks of a heap eighth
+#define HR_IGPU_RAM_AVAIL_MIB 2048.0f // drop spare blocks on UMA when system RAM headroom falls below 2 GiB
 
 static struct {
     int on, stop;
@@ -91,6 +92,15 @@ static VkDeviceSize anchor_size(const VkCtx *c, uint32_t type, VkDeviceSize bloc
 }
 
 static int room(const VkCtx *c, uint32_t type, VkDeviceSize block) {
+    // On UMA/integrated GPUs all heaps share physical RAM: holding spare blocks while system RAM or device-local
+    // memory is tight pins RAM, triggers 70-92 ms vkAllocateMemory stalls, and pushes the guest heap into swap.
+    if (c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+        float used_mb = -1.0f, total_mb = -1.0f, proc_mb = -1.0f;
+        plat_mem_info(&used_mb, &total_mb, &proc_mb);
+        if (total_mb > 0.0f && used_mb >= 0.0f && total_mb - used_mb < HR_IGPU_RAM_AVAIL_MIB) return 0;
+        int host = (c->mem_props.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+        if (host && vram_tight(c)) return 0;
+    }
     VmaBudget b[VK_MAX_MEMORY_HEAPS];
     vmaGetHeapBudgets(c->vma, b);
     const VmaBudget *h = &b[c->mem_props.memoryTypes[type].heapIndex];

@@ -371,15 +371,17 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
         e = pidx_find(&pool_index, (uintptr_t)addr, size);
         r = e ? e->buf : NULL;
     }
-    int ok = 0;
-    if (r && r->kind == POOL_IMPORT && r->buf != VK_NULL_HANDLE) {
-        int i = (int)(e - pool_index.e);
-        if ((i == 0 || pool_index.maxhi[i - 1] <= e->lo) && (i + 1 == pool_index.n || pool_index.e[i + 1].lo >= e->hi)) {
-            ResolveHit *h = rhit_slot(addr);
-            h->gen = __atomic_load_n(&pool_gen, __ATOMIC_RELAXED);   // stable: changed only under the exclusive lock
-            h->lo = e->lo, h->hi = e->hi, h->buf = r->buf, h->cls = rec_class(r);
-            h->base = r->import_lo, h->end = r->import_hi, h->alloc = NULL, h->pool = r;
-        }
+    int ok = 0, non_ov = 0;
+    if (e) {
+        int idx = (int)(e - pool_index.e);
+        non_ov = (idx == 0 || pool_index.maxhi[idx - 1] <= e->lo) &&
+                 (idx + 1 == pool_index.n || pool_index.e[idx + 1].lo >= e->hi);
+    }
+    if (r && r->kind == POOL_IMPORT && r->buf != VK_NULL_HANDLE && non_ov) {
+        ResolveHit *h = rhit_slot(addr);
+        h->gen = __atomic_load_n(&pool_gen, __ATOMIC_RELAXED);   // stable: changed only under the exclusive lock
+        h->lo = e->lo, h->hi = e->hi, h->buf = r->buf, h->cls = rec_class(r);
+        h->base = r->import_lo, h->end = r->import_hi, h->alloc = NULL, h->pool = r;
     }
     if (r && r->kind == POOL_IMPORT && r->buf) {
         out->cls = rec_class(r);
@@ -402,6 +404,14 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
             out->alloc = k->alloc;
             out->cls = VK_MCLS_DEVICE;
             ok = out->avail >= size;
+            if (ok && !r->used) plat_xchg32(&r->used, 1);
+            if (ok && non_ov && !vk_guard_on()) {
+                uint64_t clo = r->lo + i * ch, chi = clo + chunk_len(r, (uint32_t)i);
+                ResolveHit *h = rhit_slot(addr);
+                h->gen = __atomic_load_n(&pool_gen, __ATOMIC_RELAXED);
+                h->lo = clo, h->hi = chi, h->base = clo, h->end = chi;
+                h->buf = k->buf, h->alloc = k->alloc, h->cls = VK_MCLS_DEVICE, h->pool = NULL;
+            }
         }
     } else if (r && r->kind == POOL_VIRT) {
         uint64_t rel = addr - r->lo, k = rel / NVN_VPOOL_PAGE;
@@ -429,6 +439,16 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
             out->cls = VK_MCLS_DEVICE;
             ok = out->avail >= size;
             if (ok && !ph->used) plat_xchg32(&ph->used, 1);   // read first: the flag is only ever set
+            if (ok && !r->used) plat_xchg32(&r->used, 1);
+            if (ok && non_ov && !vk_guard_on()) {
+                uint64_t run_lo = r->lo + k * NVN_VPOOL_PAGE;
+                uint64_t run_hi = run_lo + (end - r->pt[k].off);
+                uint64_t phys_off = r->pt[k].off - base;
+                ResolveHit *h = rhit_slot(addr);
+                h->gen = __atomic_load_n(&pool_gen, __ATOMIC_RELAXED);
+                h->lo = run_lo, h->hi = run_hi, h->base = run_lo - phys_off, h->end = run_hi;
+                h->buf = ph->chunks[ci].buf, h->alloc = ph->chunks[ci].alloc, h->cls = VK_MCLS_DEVICE, h->pool = NULL;
+            }
         }
     }
     if (ok && !r->used) plat_xchg32(&r->used, 1);

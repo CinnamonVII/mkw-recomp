@@ -30,7 +30,15 @@ static PlatMutex lazy_lock = PLAT_MUTEX_INIT;   // leaf: taken under frz_lock (t
 static LazyBase *reg[LAZY_MAX];                 // lazy_lock
 static int nreg;
 static int lazy_mode = -1, check_on;
-static volatile int64_t s_lazy_n, s_lazy_bytes, s_lazy_eager, s_lazy_filled, s_lazy_cmp, s_check_diff, s_check_bytes;
+static volatile int64_t s_lazy_n, s_lazy_bytes, s_lazy_eager, s_lazy_filled, s_check_diff, s_check_bytes;
+#define LAZY_CMP_STRIPES 16
+static struct { _Alignas(64) volatile int64_t n; } s_lazy_cmp[LAZY_CMP_STRIPES];
+
+static inline void lazy_cmp_add(int64_t k) {
+    static _Thread_local unsigned stripe = ~0u;
+    if (stripe == ~0u) stripe = (unsigned)plat_thread_id() * 2654435761u >> 28;
+    plat_add64(&s_lazy_cmp[stripe & (LAZY_CMP_STRIPES - 1)].n, k);
+}
 
 static int inbuf(const LazyBase *b, uint64_t p) {
     uint64_t k = (p - b->plo) / 4096;
@@ -139,7 +147,7 @@ int lazy_page_base(LazyBase *b, uint64_t x, const uint8_t *s, uint64_t n, uint8_
     if (!inbuf(b, p)) {
         r = memcmp(s, (const void *)(uintptr_t)x, n) ? 2 : 0;
         if (r == 2) memcpy(tmp, (const void *)(uintptr_t)x, n);
-        plat_inc64(&s_lazy_cmp);
+        lazy_cmp_add(1);
     }
     plat_mutex_unlock_shared(&lazy_lock);
     if (b->check) {   // the base as it would have been, against the one used
@@ -151,6 +159,25 @@ int lazy_page_base(LazyBase *b, uint64_t x, const uint8_t *s, uint64_t n, uint8_
         }
     }
     return r;
+}
+
+// Skip up to 32 consecutive clean trapped whole pages under one shared lazy_lock acquisition.
+uint64_t lazy_skip_clean(LazyBase *b, uint64_t addr, const uint8_t *s, uint64_t size) {
+    if (b->check || (addr & 4095) || addr < b->plo || size < 4096 || addr + 4096 > b->phi) return 0;
+    uint64_t max_bytes = b->phi - addr;
+    if (max_bytes > size) max_bytes = size;
+    if (max_bytes > (32ull << 12)) max_bytes = 32ull << 12;
+    max_bytes &= ~4095ull;
+    uint64_t off = 0;
+    plat_mutex_lock_shared(&lazy_lock);
+    while (off < max_bytes) {
+        uint64_t p = addr + off;
+        if (inbuf(b, p) || memcmp(s + off, (const void *)(uintptr_t)p, 4096)) break;
+        off += 4096;
+    }
+    plat_mutex_unlock_shared(&lazy_lock);
+    if (off) lazy_cmp_add((int64_t)(off >> 12));
+    return off;
 }
 
 // Out of the registry, its pages still trapped back to read-write, and freed.
@@ -166,11 +193,13 @@ void lazy_free(LazyBase *b) {
 
 void lazy_log(void) {
     if (lazy_mode <= 0) return;
+    int64_t cmp = 0;
+    for (int i = 0; i < LAZY_CMP_STRIPES; i++) cmp += plat_xchg64(&s_lazy_cmp[i].n, 0);
     rt_log("mem: lazy bases since the last line: %lld (%.1f MiB, %.1f copied from the shadow), %lld pages copied "
            "before a write, %lld pages compared with guest memory at the write-back, %lld pages trapped now; check: "
            "%lld pages with %lld bytes different", (long long)plat_xchg64(&s_lazy_n, 0),
            plat_xchg64(&s_lazy_bytes, 0) / 1048576.0, plat_xchg64(&s_lazy_eager, 0) / 1048576.0,
-           (long long)plat_xchg64(&s_lazy_filled, 0), (long long)plat_xchg64(&s_lazy_cmp, 0),
+           (long long)plat_xchg64(&s_lazy_filled, 0), (long long)cmp,
            (long long)mem_base_pages(), (long long)plat_xchg64(&s_check_diff, 0),
            (long long)plat_xchg64(&s_check_bytes, 0));
 }

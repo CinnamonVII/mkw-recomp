@@ -42,6 +42,7 @@ struct CbRes {
     Range *written;
     int nwritten, cwritten;
     int32_t *wslot;    // open-addressing index of written (-1 empty), 2 * cwritten slots: note_written's lookup
+    uint8_t wb_queued; // cb_done_written already queued for this command buffer's fence
 };
 
 _Thread_local CbRes *cur;
@@ -67,9 +68,8 @@ static void written_one(void *ctx, int i) {
     if (r->written[i].own) vk_gpu_written(r->written[i].addr, r->written[i].size);
 }
 
-static void cb_done(void *arg) {   // completion thread
+static void cb_done_written(void *arg) {   // completion thread, pre-release: guest-visible GPU write-backs
     CbRes *r = arg;
-    VkCtx *c = vk_ctx();
     // MKW_WB_PAR: a callback with enough bytes to compare shares its ranges out (vk_wb_par.c)
     uint64_t wbytes = 0;
     int nown = 0;
@@ -79,6 +79,11 @@ static void cb_done(void *arg) {   // completion thread
     else
         for (int i = 0; i < r->nwritten; i++)
             if (r->written[i].own) vk_gpu_written(r->written[i].addr, r->written[i].size);
+}
+
+static void cb_done_resources(void *arg) {   // completion thread, post-release: recycle Vulkan pools/chunks and free r
+    CbRes *r = arg;
+    VkCtx *c = vk_ctx();
     for (int i = 0; i < r->npools; i++) {
         vkResetDescriptorPool(c->device, r->pools[i], 0);
         plat_mutex_lock(&spare_lock);
@@ -102,7 +107,7 @@ CbRes *cb_res_new(VkExec *ex) {
     if (!cur) rt_fatal("vk: out of memory");
     cur_fence = ex->fence;
     memset(&B, 0, sizeof B);
-    vk_completion_add(ex->fence, cb_done, cur);
+    vk_completion_add_post(ex->fence, cb_done_resources, cur);
     return cur;
 }
 
@@ -227,7 +232,10 @@ void note_written(VkExec *ex, uint64_t addr, uint64_t size) {
     int own = vk_exec_wshare_owner(ex->fence, addr, size);   // kept either way: the lookup above skips it next time
     r->written[r->nwritten++] = (Range){addr, size, own};
     wslot_put(r, r->nwritten - 1);
-    if (own) vk_mem_gpu_pending(addr, size);
+    if (own) {
+        if (!r->wb_queued) r->wb_queued = 1, vk_completion_add(ex->fence, cb_done_written, r);
+        vk_mem_gpu_pending(addr, size);
+    }
 }
 
 void vk_exec_written_share(VkExec *ex) {

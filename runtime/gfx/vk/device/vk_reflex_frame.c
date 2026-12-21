@@ -133,6 +133,13 @@ static int on(void) {
     return __atomic_load_n(&L.r, __ATOMIC_ACQUIRE) && L.sc && L.mode != VK_REFLEX_OFF;
 }
 
+int vk_rfx_active(void) {
+    if (!enter()) return 0;
+    int a = on();
+    leave();
+    return a;
+}
+
 void vk_rfx_frame_start(uint64_t id) {
     if (!enter()) return;
     unsigned v = cfg_version();

@@ -131,3 +131,76 @@ def run(exe: Path, on: int, live: int, lo: int, size: int) -> str:
 )
 def test_the_write_back(exe: Path, on: int, live: int, lo: int, says: str) -> None:
     assert run(exe, on, live, lo, 0x40) == says
+
+
+BLOOM_HARNESS = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define REG_SHIFT 21
+typedef struct { uint64_t lo, hi, fence; void *mbase, *base, *lazy; } SRange;
+static SRange spend[16];
+static int nspend;
+static uint64_t spend_gen;
+static uint64_t spend_bloom[4];
+static int spend_bloom_dirty;
+static int32_t n_mbase;
+static void lazy_free(void *p) { (void)p; }
+
+#include "bloom.inc"
+#include "remove.inc"
+#include "overlap.inc"
+
+int main(void) {
+    const uint64_t R = 1ull << REG_SHIFT;
+    // Empty spend[] rejects everything
+    assert(!spend_may_overlap(0, 10 * R));
+
+    // Add a range in region 3
+    spend[nspend++] = (SRange){.lo = 3 * R + 0x100, .hi = 3 * R + 0x200, .fence = 1};
+    spend_bloom_add(spend_bloom, spend[0].lo, spend[0].hi);
+    assert(spend_may_overlap(3 * R, 4 * R));
+    assert(!spend_may_overlap(4 * R, 5 * R));
+
+    // Multi-region range spanning regions 5..7
+    spend[nspend++] = (SRange){.lo = 5 * R + 0x100, .hi = 7 * R + 0x200, .fence = 2};
+    spend_bloom_add(spend_bloom, spend[1].lo, spend[1].hi);
+    assert(spend_may_overlap(5 * R, 6 * R));
+    assert(spend_may_overlap(6 * R, 7 * R));
+    assert(spend_may_overlap(7 * R, 8 * R));
+    assert(!spend_may_overlap(8 * R, 9 * R));
+
+    // Remove region 3: marks bloom dirty, next query rebuilds and drops region 3
+    uint64_t g0 = spend_gen;
+    spend_remove(3 * R + 0x100, 3 * R + 0x200);
+    assert(spend_gen == g0 + 1 && spend_bloom_dirty == 1);
+    assert(!spend_may_overlap(3 * R, 4 * R));
+    assert(spend_bloom_dirty == 0);
+    assert(spend_may_overlap(6 * R, 7 * R));
+
+    // Wide range (>= 256 regions) sets all bloom bits cleanly
+    uint64_t wb[4] = {0};
+    spend_bloom_add(wb, 0, 300 * R);
+    assert(spend_bloom_any(wb, 10 * R, 11 * R));
+    assert(spend_bloom_any(wb, 500 * R, 501 * R));
+    (void)n_mbase;
+    puts("ok");
+    return 0;
+}
+"""
+
+
+def test_spend_may_overlap_bloom_and_dirty_rebuild(tmp_path: Path) -> None:
+    hdr = ROOT / "runtime/gfx/vk/mem/vk_mem_internal.h"
+    cuts = {
+        "bloom.inc": srccut.between(hdr, "static inline void spend_bloom_add(", "extern PlatMutex touch_lock;"),
+        "remove.inc": srccut.function(SOURCE, "static int spend_oldest(") + srccut.function(SOURCE, "static void spend_remove("),
+        "overlap.inc": srccut.function(SOURCE, "int spend_may_overlap("),
+    }
+    exe = srccut.build(tmp_path, BLOOM_HARNESS, cuts, flags=("-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function"))
+    r = srccut.run(exe)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "ok"

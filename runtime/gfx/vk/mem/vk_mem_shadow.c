@@ -209,23 +209,24 @@ static void base_follow(PoolRec *r, uint64_t a, uint64_t b) {
 // shadow_lock held: copies [a, b) into the shadow, leaving out the bytes of GPU writes not copied back yet (spend from
 // index i on), or merging them in by bytes. The bytes come from src (a submit-time capture) or, NULL, guest memory.
 static void shadow_copy(PoolRec *r, uint64_t a, uint64_t b, int i, const uint8_t *src) {
-    for (; i < nspend; i++)
-        if (spend[i].lo < b && spend[i].hi > a && spend_blocks(&spend[i])) {
-            uint64_t lo = spend[i].lo > a ? spend[i].lo : a, hi = spend[i].hi < b ? spend[i].hi : b;
-            int merged = spend[i].merge && shadow_merge(r, lo, hi, src ? src + (lo - a) : NULL);
-            if (!merged && lost_on > 0 && !src) lost_skip(r, lo, hi, spend_old(lo, hi));
-            if (!merged && watch_hi) watch_event("skip (pending)", lo, hi, spend[i].fence, hi - lo);
-            if (spend[i].lo > a) shadow_copy(r, a, spend[i].lo, i + 1, src);
-            if (spend[i].hi < b) shadow_copy(r, spend[i].hi, b, i + 1, src ? src + (spend[i].hi - a) : NULL);
-            return;
-        }
+    if (i > 0 || spend_may_overlap(a, b))
+        for (; i < nspend; i++)
+            if (spend[i].lo < b && spend[i].hi > a && spend_blocks(&spend[i])) {
+                uint64_t lo = spend[i].lo > a ? spend[i].lo : a, hi = spend[i].hi < b ? spend[i].hi : b;
+                int merged = spend[i].merge && shadow_merge(r, lo, hi, src ? src + (lo - a) : NULL);
+                if (!merged && lost_on > 0 && !src) lost_skip(r, lo, hi, spend_old(lo, hi));
+                if (!merged && watch_hi) watch_event("skip (pending)", lo, hi, spend[i].fence, hi - lo);
+                if (spend[i].lo > a) shadow_copy(r, a, spend[i].lo, i + 1, src);
+                if (spend[i].hi < b) shadow_copy(r, spend[i].hi, b, i + 1, src ? src + (spend[i].hi - a) : NULL);
+                return;
+            }
     // A read-trapped page still holds the shadow's bytes: copying it would fault and fill it for nothing. The GPU's
     // writes stamp their pages (vk_guest_written), so every sync after a fence would.
     if (src) {
         memcpy(r->smap + (a - r->import_lo), src, b - a);
         shadow_flush(r, a, b);
         s_copied += b - a;
-        if (n_early_base) base_follow(r, a, b);
+        if (n_early_base && spend_may_overlap(a, b)) base_follow(r, a, b);
         return;
     }
     for (uint64_t x = a, y; x < b; x = y) {
@@ -238,7 +239,7 @@ static void shadow_copy(PoolRec *r, uint64_t a, uint64_t b, int i, const uint8_t
         mem_copy_out(r->smap + (x - r->import_lo), x, y - x);   // MKW_EARLY_READ's watched pages stay watched
         shadow_flush(r, x, y);
         s_copied += y - x;
-        if (n_early_base) base_follow(r, x, y);
+        if (n_early_base && spend_may_overlap(x, y)) base_follow(r, x, y);
     }
 }
 
@@ -316,22 +317,94 @@ void shadow_apply_run(PoolRec *r, uint64_t a, uint64_t b, const uint8_t *src) { 
 int hot_mode = -1;
 static uint64_t s_hot_syncs, s_hot_pages;   // gen_lock
 
-// gen_lock held: stamps the written pages of the pools, tracked[i] for each.
-void shadow_query_pools(PoolRec **rs, uint8_t *tracked, int n, int hot_on) {
-    for (int i = 0; i < n; i++) {
-        PoolRec *r = rs[i];
-        uint64_t p0 = ww_pages;
-        ww_peek = hot_on && r->shot;
-        tracked[i] = (uint8_t)shadow_query(r->import_lo, r->import_hi, ++gen_now);
-        int found = ww_pages != p0;
-        if (ww_peek) {
-            r->shot--, s_hot_syncs++, s_hot_pages += ww_pages - p0;
-            ww_peek = 0;
+#define SHADOW_SPAN_GAP (16ull << 10)   // match vk_mem_capture.c MKW_CAP_SPAN_KIB default (0 stray faults)
+typedef struct { uint64_t lo; int i; } ShadowOrd;
+
+static int shadow_ord_cmp(const void *a, const void *b) {
+    uint64_t x = ((const ShadowOrd *)a)->lo, y = ((const ShadowOrd *)b)->lo;
+    return x < y ? -1 : x > y;
+}
+
+// gen_lock held: any page of the pool stamped g.
+static int shadow_pool_stamped(const PoolRec *r, uint32_t g) {
+    for (uint64_t x = r->import_lo & ~((1ull << GEN_PAGE_SHIFT) - 1); x < r->import_hi;
+         x += 1ull << GEN_PAGE_SHIFT) {
+        if (reg_max[x >> REG_SHIFT] < g) {
+            x = (x | ((1ull << REG_SHIFT) - 1)) + 1 - (1ull << GEN_PAGE_SHIFT);
             continue;
         }
-        r->shist = (uint8_t)(r->shist << 1 | found);
-        if (hot_on && __builtin_popcount(r->shist) >= 4) r->shot = HOT_SYNCS, r->shist = 0;
+        const uint32_t *ch = gen_chunk[x >> GEN_CHUNK_SHIFT];
+        if (ch && ch[(x >> GEN_PAGE_SHIFT) & (GEN_PER_CHUNK - 1)] == g) return 1;
     }
+    return 0;
+}
+
+// gen_lock held: stamps the written pages of the pools, tracked[i] for each.
+// Neighboring pools within SHADOW_SPAN_GAP sharing the same hot/cold mode are queried as one span (as cap_query does).
+void shadow_query_pools(PoolRec **rs, uint8_t *tracked, int n, int hot_on) {
+    if (n <= 1) {
+        for (int i = 0; i < n; i++) {
+            PoolRec *r = rs[i];
+            uint64_t p0 = ww_pages;
+            ww_peek = hot_on && r->shot;
+            tracked[i] = (uint8_t)shadow_query(r->import_lo, r->import_hi, ++gen_now);
+            int found = ww_pages != p0;
+            if (ww_peek) {
+                r->shot--, s_hot_syncs++, s_hot_pages += ww_pages - p0;
+                ww_peek = 0;
+                continue;
+            }
+            r->shist = (uint8_t)(r->shist << 1 | found);
+            if (hot_on && __builtin_popcount(r->shist) >= 4) r->shot = HOT_SYNCS, r->shist = 0;
+        }
+        return;
+    }
+    ShadowOrd ord_buf[64];
+    ShadowOrd *ord = n <= 64 ? ord_buf : malloc(sizeof *ord * (size_t)n);
+    if (!ord) rt_fatal("vk: out of memory (shadow query sort)");
+    for (int i = 0; i < n; i++) ord[i] = (ShadowOrd){rs[i]->import_lo, i};
+    qsort(ord, (size_t)n, sizeof *ord, shadow_ord_cmp);
+    for (int a = 0; a < n;) {
+        const PoolRec *r0 = rs[ord[a].i];
+        int peek = (hot_on && r0->shot) ? 1 : 0, b = a + 1;
+        uint64_t lo = r0->import_lo, hi = r0->import_hi;
+        for (; b < n; b++) {
+            const PoolRec *r = rs[ord[b].i];
+            int rp = (hot_on && r->shot) ? 1 : 0;
+            if (rp != peek || r->import_lo > hi + SHADOW_SPAN_GAP) break;
+            if (r->import_hi > hi) hi = r->import_hi;
+        }
+        uint32_t g = ++gen_now;
+        uint64_t p0 = ww_pages;
+        ww_peek = peek;
+        int trk = shadow_query(lo, hi, g);
+        ww_peek = 0;
+        if (!trk && b - a > 1) {   // something in the gap is unwatched: fall back to per-pool queries
+            for (int k = a; k < b; k++) {
+                PoolRec *r = rs[ord[k].i];
+                ww_peek = peek;
+                tracked[ord[k].i] = (uint8_t)shadow_query(r->import_lo, r->import_hi, ++gen_now);
+                ww_peek = 0;
+            }
+            g = 0;
+        } else {
+            for (int k = a; k < b; k++) tracked[ord[k].i] = (uint8_t)trk;
+        }
+        if (peek) {
+            s_hot_pages += ww_pages - p0;
+            for (int k = a; k < b; k++) rs[ord[k].i]->shot--, s_hot_syncs++;
+        } else {
+            for (int k = a; k < b; k++) {
+                PoolRec *r = rs[ord[k].i];
+                int found = b - a == 1 ? (ww_pages != p0)
+                                       : shadow_pool_stamped(r, g ? g : gen_now - (uint32_t)(b - 1 - k));
+                r->shist = (uint8_t)(r->shist << 1 | found);
+                if (hot_on && __builtin_popcount(r->shist) >= 4) r->shot = HOT_SYNCS, r->shist = 0;
+            }
+        }
+        a = b;
+    }
+    if (ord != ord_buf) free(ord);
 }
 
 // shadow_lock held: syncs rs[0..n) for the submission fence (its pools skip it from then on).
@@ -398,15 +471,19 @@ static void early_bases(void) {   // shadow_lock held
                any_mode == 2 ? "in the B blocks" : any_mode ? "on" : "off");
     }
     int any = RT_KNOB_ON(any_mode);
+    uint64_t obloom[4] = {0};
+    for (int j = 0; j < nspend; j++)
+        if (spend[j].part != s_part) spend_bloom_add(obloom, spend[j].lo, spend[j].hi);
     for (int i = 0; i < nspend && n_want; i++) {
         const SRange *e = &spend[i];
         if (e->part != s_part || !e->merge || e->btried || !e->pool ||
             (!any && (e->pool->ssub != e->fence || e->pool->stouched)))
             continue;
         int other = 0;
-        for (int j = 0; j < nspend && !other; j++)
-            if (spend[j].part != s_part && spend[j].lo < e->hi && spend[j].hi > e->lo)
-                other = spend[j].lo == e->lo && spend[j].hi == e->hi ? 2 : 1;
+        if (spend_bloom_any(obloom, e->lo, e->hi))
+            for (int j = 0; j < nspend && !other; j++)
+                if (spend[j].part != s_part && spend[j].lo < e->hi && spend[j].hi > e->lo)
+                    other = spend[j].lo == e->lo && spend[j].hi == e->hi ? 2 : 1;
         if (other) {
             spend[i].eother = (uint8_t)other;
             continue;
@@ -416,7 +493,11 @@ static void early_bases(void) {   // shadow_lock held
     }
 }
 
-// The early thread: one pool at a time, so the sync before a submit waits for one pool at most.
+// The early thread: prioritizes pending merge bases (spend_take + early_bases) before syncing pools, and limits
+// pool batching to EARLY_BATCH (or 1 when sync_wants or n_want is set) so vk_mem_shadow_sync never waits behind a
+// long chain of pool syncs (baseline6: EARLY_BATCH 16 pushed shadow_lock p50 from 2.52 to 9.43-30.03 ms and left
+// 33.3 MiB of not_synced bases; baseline4 with 1 pool at a time had 0.3 MiB).
+#define EARLY_BATCH 4
 static void early_main(void *arg) {
     (void)arg;
     plat_mutex_lock(&touch_lock);
@@ -434,25 +515,43 @@ static void early_main(void *arg) {
             continue;
         }
         plat_mutex_lock(&shadow_lock);
-        plat_mutex_lock(&touch_lock);
-        PoolRec *r = nstouch ? stouch[--nstouch] : NULL;
-        plat_mutex_unlock(&touch_lock);
-        if (r) {
-            uint64_t t0 = qpc(), f = r->sfence;
-            sdone_drain();
-            sync_fence = f;
-            sync_pools(&r, 1, f, __atomic_load_n(&vk_replay_submit, __ATOMIC_RELAXED));
-            s_early++, s_t_early += qpc() - t0;
-        }
+        // Take pending merge bases first while they are fresh instead of starving them behind pool syncs.
+        // Letting the replay's sync interrupt early_bases pushed 179-508 MiB per 60 frames onto the replay thread
+        // (baseline5: merge bases 1.84 -> 26.13 ms median, shadow_lock 2.52 -> 10.81 ms).
         __atomic_store_n(&want_new, 0, __ATOMIC_RELAXED);
-        // The writes noted since go into spend first: woken by a note with no pool to sync, the thread looked at a spend
-        // without them, and every base went to the sync before the submit (ebd1: ~600 MiB per 60 frames, none of it
-        // held back by another part's write).
         spend_take();
         if (n_want) {
             uint64_t t0 = qpc();
             early_bases();
             s_t_early += qpc() - t0;
+        }
+        PoolRec *eb[EARLY_BATCH];
+        int ne = 0;
+        uint64_t ef = 0;
+        if (!__atomic_load_n(&sync_wants, __ATOMIC_ACQUIRE)) {
+            int max_eb = n_want ? 1 : EARLY_BATCH;
+            plat_mutex_lock(&touch_lock);
+            if (nstouch) {
+                eb[ne++] = stouch[--nstouch];
+                ef = eb[0]->sfence;
+                while (ne < max_eb && nstouch && stouch[nstouch - 1]->sfence == ef)
+                    eb[ne++] = stouch[--nstouch];
+            }
+            plat_mutex_unlock(&touch_lock);
+        }
+        if (ne) {
+            uint64_t t0 = qpc();
+            sdone_drain();
+            sync_fence = ef;
+            sync_pools(eb, ne, ef, __atomic_load_n(&vk_replay_submit, __ATOMIC_RELAXED));
+            s_early += (uint64_t)ne, s_t_early += qpc() - t0;
+            __atomic_store_n(&want_new, 0, __ATOMIC_RELAXED);
+            spend_take();
+            if (n_want) {
+                t0 = qpc();
+                early_bases();
+                s_t_early += qpc() - t0;
+            }
         }
         plat_mutex_unlock(&shadow_lock);
         plat_mutex_lock(&touch_lock);
@@ -507,11 +606,15 @@ void vk_mem_shadow_sync(uint64_t fence) {
     spend_take_locked();
     uint64_t part = s_part++;
     plat_mutex_unlock(&touch_lock);
+    uint64_t obloom[4] = {0};
+    for (int j = 0; j < nspend; j++)
+        if (spend[j].part != part) spend_bloom_add(obloom, spend[j].lo, spend[j].hi);
     for (int i = 0; i < nspend; i++)
         if (spend[i].part == part && spend[i].merge && !spend[i].btried) {
             int why = 2;
-            for (int j = 0; j < nspend && why; j++)
-                if (spend[j].part != part && spend[j].lo < spend[i].hi && spend[j].hi > spend[i].lo) why = 0;
+            if (spend_bloom_any(obloom, spend[i].lo, spend[i].hi))
+                for (int j = 0; j < nspend && why; j++)
+                    if (spend[j].part != part && spend[j].lo < spend[i].hi && spend[j].hi > spend[i].lo) why = 0;
             for (int j = 0; j < n && why == 2; j++)
                 if (sbatch[j] == spend[i].pool) why = 1;
             uint64_t len = spend[i].hi - spend[i].lo;

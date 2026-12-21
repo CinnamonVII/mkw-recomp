@@ -223,6 +223,14 @@ const VkTexImage *vk_texture_by_id(int id, view_t *view, int *has_view) {
     return r;
 }
 
+typedef struct { const void *mem; uint64_t size; int bw, bh; uint8_t bc1; } AstcScan;
+
+static void astc_prescan_cb(void *ctx, uint32_t i) {
+    AstcScan *a = ctx;
+    AstcScan *s = &a[i];
+    s->bc1 = (uint8_t)vk_tex_astc_is_bc1(s->mem, s->size, s->bw, s->bh);
+}
+
 // Batched precheck for parallel replay (vk_exec_par.c precheck): takes tex_lock + slots_lock once, resolves already-
 // uploaded clean mirrored slots via a single vk_mem_changed_snap_batch() call (1-2 gen_lock acquisitions instead of
 // ~1,800), and delegates only unresolved, dirty, or pending-upload slots to vk_texture_by_id_locked().
@@ -330,6 +338,124 @@ uint32_t vk_texture_precheck_batch(const uint32_t *tids, int n) {
             } else {
                 slow_ids[nslow++] = id;
             }
+        }
+    }
+    if (nslow >= 4) {
+        // Parallel ASTC BC1/BC7 opacity pre-scan for unresolved slots that will create new images.
+        static AstcScan *ascan;
+        static int ascan_cap;
+        int nas = 0;
+        if (vk_tex_astc_bc1_on()) {
+            if (nslow > ascan_cap) {
+                ascan_cap = nslow + 64;
+                if (!(ascan = realloc(ascan, sizeof *ascan * (size_t)ascan_cap)))
+                    rt_fatal("vk: out of memory (astc prescan)");
+            }
+            for (int j = 0; j < nslow; j++) {
+                int id = slow_ids[j];
+                if (id < 0 || id >= ntslots || !tslots[id].used) continue;
+                TexSlot *s = &tslots[id];
+                if (s->ce && s->cgen == agen[sinfo[id] & 0xffff]) continue;
+                const tex_t *t = &s->t;
+                const nvn_texdesc *d = &t->d;
+                TexVkFormat f;
+                int bw = 0, bh = 0;
+                if (!t->mem || !t->L.size || d->target == NVN_TEXTURE_TARGET_BUFFER ||
+                    d->width >= 4096 || d->height >= 4096 || (uint64_t)d->width * d->height < 256u * 256u ||
+                    (d->flags & NVN_TEXTURE_FLAGS_SPARSE) || nvn_gpu_only((uint64_t)(uintptr_t)t->mem) ||
+                    !tex_vk_format(d->format, &f) || !f.astc_bc7 || !nvn_fmt_bpb(d->format, &bw, &bh))
+                    continue;
+                TexKey k;
+                make_key(t, &k);
+                if (nvn_hm_get(&by_key, &k) || nvn_hm_get(&by_addr, &k.addr)) continue;
+                int dup = 0;
+                for (int q = 0; q < nas; q++)
+                    if (ascan[q].mem == t->mem && ascan[q].size == t->L.size) { dup = 1; break; }
+                if (!dup) ascan[nas++] = (AstcScan){t->mem, t->L.size, bw, bh, 0};
+            }
+            if (nas >= 2) {
+                vk_texture_unlock();
+                for (int q = 0; q < nas; q++)
+                    mem_spill_thaw((uint64_t)(uintptr_t)ascan[q].mem, (uint64_t)(uintptr_t)ascan[q].mem + ascan[q].size);
+                tex_par_for((uint32_t)nas, astc_prescan_cb, ascan);
+                vk_texture_lock();
+            } else {
+                nas = 0;
+            }
+        }
+        // Resolve slow_ids and batch small (< UP_PAR_MIN) first-time uploads together.
+        static Tex **up_batch;
+        static uint64_t *up_addrs, *up_sizes;
+        static uint32_t *up_sinces;
+        static int8_t *up_ch;
+        static int up_cap;
+        if (nslow > up_cap) {
+            int cap = nslow + 64;
+            up_batch = realloc(up_batch, sizeof *up_batch * (size_t)cap);
+            up_addrs = realloc(up_addrs, sizeof *up_addrs * (size_t)cap);
+            up_sizes = realloc(up_sizes, sizeof *up_sizes * (size_t)cap);
+            up_sinces = realloc(up_sinces, sizeof *up_sinces * (size_t)cap);
+            up_ch = realloc(up_ch, sizeof *up_ch * (size_t)cap);
+            if (!up_batch || !up_addrs || !up_sizes || !up_sinces || !up_ch)
+                rt_fatal("vk: out of memory (upload batch)");
+            up_cap = cap;
+        }
+        int nup = 0;
+        for (int j = 0; j < nslow; j++) {
+            int id = slow_ids[j];
+            if (vk_texture_checked(id, ep) || id < 0 || id >= ntslots || !tslots[id].used) continue;
+            TexSlot *s = &tslots[id];
+            if (vk_tex_reg_limit && (int32_t)((uint32_t)(sinfo[id] >> 16) - vk_tex_reg_limit) > 0) continue;
+            uint32_t g = agen[sinfo[id] & 0xffff];
+            if (!s->ce || s->cgen != g) {
+                int hinted = 0;
+                for (int q = 0; q < nas; q++) {
+                    if (ascan[q].mem == s->t.mem && ascan[q].size == s->t.L.size) {
+                        vk_tex_set_bc1_hint(ascan[q].mem, ascan[q].size, ascan[q].bc1);
+                        hinted = 1;
+                        break;
+                    }
+                }
+                view_t v;
+                int hv;
+                s->ce = slot_resolve(s, &v, &hv);
+                if (hinted) vk_tex_clear_bc1_hint();
+                s->cview = v, s->chas_view = (uint8_t)hv;
+                s->cgen = g;
+                s->cepoch = 0;
+            }
+            Tex *e = s->ce;
+            if (!e || !vk_tex_batch_eligible(e)) continue;
+            int dup = 0;
+            for (int q = 0; q < nup; q++)
+                if (up_batch[q] == e) { dup = 1; break; }
+            if (dup) continue;
+            up_batch[nup] = e;
+            up_addrs[nup] = e->pub.addr;
+            up_sizes[nup] = e->t.L.size;
+            up_sinces[nup] = e->uploaded ? e->wgen : 0;
+            nup++;
+        }
+        if (nup >= 2) {
+            unlock_slots();
+            uint32_t now = 0;
+            vk_mem_changed_snap_batch(up_addrs, up_sizes, up_sinces, ep, nup, &now, up_ch);
+            int send = 0;
+            for (int q = 0; q < nup; q++) {
+                Tex *e = up_batch[q];
+                if (e->uploaded && up_ch[q] == 0) {
+                    e->wgen = now;
+                    e->last_ch = 0;
+                    e->checked = ep;
+                    e->seen = ep;
+                } else if (!e->uploaded || up_ch[q] == 1) {
+                    e->wgen = now;
+                    if (e->uploaded) e->last_ch = 1;
+                    up_batch[send++] = e;
+                }
+            }
+            if (send >= 2) vk_tex_upload_batch(up_batch, send);
+            lock_slots();
         }
     }
     for (int j = 0; j < nslow; j++) {

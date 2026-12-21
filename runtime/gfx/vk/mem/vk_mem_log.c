@@ -326,13 +326,10 @@ static void mirror_mode(int discrete) {
     const char *fi = cfg_get("MKW_FREEZE_IDLE");
     freeze_idle = fi && *fi ? atoi(fi) : 60;
     if (freeze_idle < 0) freeze_idle = 0;
-    // Volatile write-watch regions (vk_mem_gen.c): on by default on Windows, where they were measured; elsewhere the
-    // write watch is userfaultfd's, with costs of its own, and MKW_WW_VOLATILE=1 turns them on.
-#ifdef _WIN32
+    // Volatile write-watch regions (vk_mem_gen.c): on by default on all platforms. On Windows they skip the TLB flush
+    // and dirty-bit fault of GetWriteWatch resets; on Linux PAGEMAP_SCAN without PM_SCAN_WP_MATCHING similarly skips
+    // the kernel page-table WP reset, TLB flush, and next-write uffd-wp fault. MKW_WW_VOLATILE=0 turns them off.
     const char *vol_def = "1";
-#else
-    const char *vol_def = "0";
-#endif
     ww_vol_mode = rt_knob("WW_VOLATILE", vol_def);
     const char *vr = cfg_get("MKW_WW_VOLATILE_RUN"), *vt = cfg_get("MKW_WW_VOLATILE_RESET");
     ww_vol_run = vr && *vr ? atoi(vr) : 4;

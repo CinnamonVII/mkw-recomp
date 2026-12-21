@@ -122,3 +122,156 @@ def test_the_shadow_holds_whole_pages_and_is_flushed_after_its_copy(exe: Path) -
 
 def test_a_failed_allocation_asks_for_the_report_later(exe: Path) -> None:
     assert out(exe, "fail") == ["0", "1", "3", "0"]  # 7fd358ec: not under pool_lock
+
+
+SPAN_HARNESS = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define GEN_PAGE_SHIFT 12
+#define GEN_CHUNK_SHIFT 28
+#define GEN_PER_CHUNK (1u << (GEN_CHUNK_SHIFT - GEN_PAGE_SHIFT))
+#define REG_SHIFT 21
+#define HOT_SYNCS 32
+
+typedef struct { uint64_t import_lo, import_hi; uint8_t shist, shot; } PoolRec;
+
+static uint32_t gen_now;
+static uint64_t ww_pages, s_hot_syncs, s_hot_pages;
+static int ww_peek;
+static uint32_t *gen_chunk[4];
+static uint32_t chunk0[GEN_PER_CHUNK];
+static uint32_t reg_max[256];
+static int q_count;
+static uint64_t q_lo[8], q_hi[8];
+static int q_peek[8];
+static uint64_t stamp_addr;
+static int fail_range;
+
+static void rt_fatal(const char *m) { puts(m); abort(); }
+static int shadow_query(uint64_t lo, uint64_t hi, uint32_t g) {
+    assert(q_count < 8);
+    q_lo[q_count] = lo, q_hi[q_count] = hi, q_peek[q_count] = ww_peek;
+    q_count++;
+    if (fail_range && hi - lo > (16ull << 10)) return 0;   // simulate unwatched byte in the gap
+    if (stamp_addr >= lo && stamp_addr < hi) {
+        chunk0[(stamp_addr >> GEN_PAGE_SHIFT) & (GEN_PER_CHUNK - 1)] = g;
+        reg_max[stamp_addr >> REG_SHIFT] = g;
+        ww_pages++;
+    }
+    return 1;
+}
+
+#include "span.inc"
+
+static void reset(void) {
+    memset(chunk0, 0, sizeof chunk0);
+    memset(reg_max, 0, sizeof reg_max);
+    gen_chunk[0] = chunk0;
+    q_count = 0, ww_pages = 0, s_hot_syncs = 0, s_hot_pages = 0, ww_peek = 0, stamp_addr = 0, fail_range = 0;
+}
+
+int main(void) {
+    // 1. Two cold neighbors (4 KiB gap <= 16 KiB) merge; far pool (>16 KiB gap) and hot neighbor stay separate.
+    reset();
+    PoolRec p0 = {.import_lo = 0x10000, .import_hi = 0x12000};
+    PoolRec p1 = {.import_lo = 0x13000, .import_hi = 0x15000};   // 4 KiB gap from p0 -> merged
+    PoolRec p2 = {.import_lo = 0x16000, .import_hi = 0x18000, .shot = 5};   // hot -> separate from cold span
+    PoolRec p3 = {.import_lo = 0x30000, .import_hi = 0x32000};   // far gap -> separate
+    PoolRec *rs[4] = {&p3, &p1, &p2, &p0};   // unsorted input
+    uint8_t trk[4] = {0};
+    stamp_addr = 0x13000;   // only p1 is written
+    shadow_query_pools(rs, trk, 4, 1);
+    assert(q_count == 3);
+    assert(q_lo[0] == 0x10000 && q_hi[0] == 0x15000 && q_peek[0] == 0);   // p0+p1 merged
+    assert(q_lo[1] == 0x16000 && q_hi[1] == 0x18000 && q_peek[1] == 1);   // p2 hot
+    assert(q_lo[2] == 0x30000 && q_hi[2] == 0x32000 && q_peek[2] == 0);   // p3 far
+    assert(trk[0] && trk[1] && trk[2] && trk[3]);
+    assert(p0.shist == 0 && p1.shist == 1 && p3.shist == 0 && p2.shot == 4 && s_hot_syncs == 1);
+
+    // 2. Untracked gap triggers per-pool fallback so each pool gets its own query
+    reset();
+    p0 = (PoolRec){.import_lo = 0x10000, .import_hi = 0x12000};
+    p1 = (PoolRec){.import_lo = 0x14000, .import_hi = 0x16000};
+    PoolRec *fb[2] = {&p0, &p1};
+    uint8_t ftrk[2] = {0};
+    fail_range = 1;
+    stamp_addr = 0x10000;
+    shadow_query_pools(fb, ftrk, 2, 1);
+    assert(q_count == 3);   // 1 failed merged span + 2 individual retries
+    assert(q_lo[1] == 0x10000 && q_hi[1] == 0x12000);
+    assert(q_lo[2] == 0x14000 && q_hi[2] == 0x16000);
+    assert(ftrk[0] == 1 && ftrk[1] == 1);
+    assert(p0.shist == 1 && p1.shist == 0);
+
+    puts("ok");
+    return 0;
+}
+"""
+
+
+def test_shadow_query_pools_merges_neighbor_spans(tmp_path: Path) -> None:
+    cut = srccut.between(SOURCE, "#define SHADOW_SPAN_GAP", "// shadow_lock held: syncs rs[0..n)")
+    exe = srccut.build(tmp_path, SPAN_HARNESS, {"span.inc": cut}, name="span", flags=("-std=gnu11", "-Wall", "-Werror"))
+    r = srccut.run(exe)
+    assert r.returncode == 0 and r.stdout == "ok\n", r.stdout + r.stderr
+
+
+EARLY_YIELD_HARNESS = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct { uint64_t ssub; int stouched; } PoolRec;
+typedef struct { uint64_t lo, hi, part, fence; int merge, btried; PoolRec *pool; void *mbase; uint8_t eother; } SRange;
+
+static int any_mode = 1;
+static uint64_t s_part = 1;
+static int nspend, n_want, n_early_base, s_early_bases;
+static SRange spend[4];
+static int take_calls;
+
+static int rt_knob(const char *k, const char *d) { (void)k, (void)d; return 1; }
+#define RT_KNOB_ON(x) ((x) != 0)
+static void rt_log(const char *fmt, ...) { (void)fmt; }
+static void spend_bloom_add(uint64_t b[4], uint64_t lo, uint64_t hi) { (void)b, (void)lo, (void)hi; }
+static int spend_bloom_any(const uint64_t b[4], uint64_t lo, uint64_t hi) { (void)b, (void)lo, (void)hi; return 0; }
+static void take_base(int i) {
+    take_calls++;
+    spend[i].btried = 1;
+    spend[i].mbase = (void *)1;
+    n_want--;
+}
+
+#include "early_bases.inc"
+
+int main(void) {
+    PoolRec p = {0};
+    for (int i = 0; i < 3; i++)
+        spend[i] = (SRange){.lo = (uint64_t)i * 4096, .hi = (uint64_t)(i + 1) * 4096, .part = 1, .merge = 1, .pool = &p};
+    nspend = 3, n_want = 3;
+
+    // Completes all pending bases on the early thread so the replay sync is not stalled with hundreds of MiB.
+    early_bases();
+    assert(take_calls == 3 && n_want == 0 && n_early_base == 3 && s_early_bases == 3);
+
+    puts("ok");
+    return 0;
+}
+"""
+
+
+def test_early_bases_completes_all_pending_ranges(tmp_path: Path) -> None:
+    cut = srccut.function(SOURCE, "static void early_bases(")
+    exe = srccut.build(
+        tmp_path,
+        EARLY_YIELD_HARNESS,
+        {"early_bases.inc": cut},
+        name="early_complete",
+        flags=("-std=gnu11", "-Wall", "-Werror"),
+    )
+    r = srccut.run(exe)
+    assert r.returncode == 0 and r.stdout == "ok\n", r.stdout + r.stderr

@@ -237,6 +237,8 @@ int64_t mem_spill_pages(void);                             // pages spilled now
 int64_t mem_spill_hold_max_us(void);   // the longest frz_lock hold of a spill chunk since the last call
 void mem_spill_stats(int64_t out[5]);                      // spilled now; totals: spilled, of them zero, filled by an
                                                            // access, filled by a thaw
+uint32_t mem_spill_filled_info(uint64_t lo, uint64_t hi, uint32_t *strikes);   // newest fill timestamp (0 never) and max fill strikes in [lo, hi)
+void mem_spill_thaw(uint64_t lo, uint64_t hi);   // restore spilled pages in [lo, hi) in FILL_PAGES chunks before parallel reads
 // MKW_EARLY_READ=1 (memory_early.c, a diagnosis): the pages a submit's GPU work writes are watched from the submit
 // (fence: its value) until first touched, counting the game's touches before the GPU finished it.
 int mem_early_on(void);

@@ -136,3 +136,67 @@ def test_push_const_off_puts_zeros_back(exe: Path) -> None:
 
 def test_c24_holds_what_the_stage_pushed(exe: Path) -> None:
     assert out(exe, "c24") == [1, 256, 1, 1, 9]  # 8169dffa
+
+
+TEX_HOIST_HARNESS = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint64_t VkImage, VkSampler, VkImageView;
+typedef struct { VkSampler sampler; VkImageView imageView; int imageLayout; } VkDescriptorImageInfo;
+typedef union { VkDescriptorImageInfo image; uint64_t w[3]; } VkDescSlot;
+typedef struct { int32_t slot; uint16_t type; int separate; } GfxShaderRes;
+typedef struct { uint64_t tex[6][128], img[6][32]; } VkExec;
+enum { VK_IMAGE_LAYOUT_GENERAL = 1 };
+
+static int g_slots_gen_calls, g_epoch_calls, g_samp_gen_calls, g_td_mode_calls;
+static uint32_t vk_texture_slots_gen(void) { g_slots_gen_calls++; return 1; }
+static uint32_t vk_texture_epoch(void) { g_epoch_calls++; return 2; }
+static uint32_t vk_sampler_gen(void) { g_samp_gen_calls++; return 3; }
+static int td_mode(void) { g_td_mode_calls++; return 1; }
+static int ru_cap;
+static void ru_note_slot(int a, int b, int c) { (void)a, (void)b, (void)c; }
+static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage, int separate,
+                     uint32_t gen, uint32_t ep, uint32_t sg, int td_on, VkDescriptorImageInfo *out, int *locked) {
+    (void)ex, (void)r, (void)storage, (void)separate, (void)locked;
+    assert(gen == 1 && ep == 2 && sg == 3 && td_on == 1);
+    *out = (VkDescriptorImageInfo){(VkSampler)h, (VkImageView)h, VK_IMAGE_LAYOUT_GENERAL};
+}
+
+static void run_loop(VkExec *ex, const GfxShaderRes *r, uint32_t cnt, VkDescSlot *o) {
+    int img = 0, st = 0;
+#include "loop.inc"
+    (void)locked;
+}
+
+int main(void) {
+    VkExec ex = {0};
+    for (int i = 0; i < 8; i++) ex.tex[0][i] = (uint64_t)(i + 1);
+    GfxShaderRes r = {.slot = 0, .type = 3, .separate = 0};
+    VkDescSlot o[8] = {0};
+    run_loop(&ex, &r, 8, o);
+    assert(g_slots_gen_calls == 1 && g_epoch_calls == 1 && g_samp_gen_calls == 1 && g_td_mode_calls == 1);
+    for (int i = 0; i < 8; i++) assert(o[i].image.imageView == (VkImageView)(i + 1));
+    puts("ok");
+    return 0;
+}
+"""
+
+
+def test_fill_binding_hoists_texture_gen_reads_out_of_loop(tmp_path: Path) -> None:
+    cut = srccut.between(
+        SOURCE,
+        "            int locked = 0;   // tex_info takes the texture lock for the lookups that need it",
+        "            if (locked == 1) vk_texture_unlock_shared();",
+    )
+    exe = srccut.build(
+        tmp_path,
+        TEX_HOIST_HARNESS,
+        {"loop.inc": cut},
+        name="tex_hoist",
+        flags=("-std=gnu11", "-Wall", "-Werror"),
+    )
+    r = srccut.run(exe)
+    assert r.returncode == 0 and r.stdout == "ok\n", r.stdout + r.stderr

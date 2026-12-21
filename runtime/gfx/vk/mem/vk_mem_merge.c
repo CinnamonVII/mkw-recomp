@@ -237,6 +237,10 @@ static void merge_back_runs(uint64_t addr, uint64_t size, const uint8_t *s, cons
     uint8_t g[4096];   // guest memory over [gx, pend), with cw
     uint8_t tmp[4096];
     for (uint64_t i = 0; i < size;) {
+        if (lazy && !((addr + i) & 4095) && size - i >= 4096) {
+            uint64_t skip = lazy_skip_clean(lazy, addr + i, s + i, size - i);
+            if (skip) { i += skip; continue; }
+        }
         uint64_t pend = ((addr + i) & ~0xfffull) + 0x1000 - addr;
         if (pend > size) pend = size;
         const uint8_t *b = base;   // b[i..pend) is the page's base

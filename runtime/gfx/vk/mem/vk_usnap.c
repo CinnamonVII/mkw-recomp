@@ -632,8 +632,8 @@ static void hits_flush(void);
 void vk_usnap_end(uint64_t fence) {
     p2_join();
     hits_flush();
-    if (U.arena) vk_completion_add(fence, arena_done, U.arena), U.arena = NULL;
-    if (H.arena) vk_completion_add(fence, arena_done, H.arena), H.arena = NULL;
+    if (U.arena) vk_completion_add_post(fence, arena_done, U.arena), U.arena = NULL;
+    if (H.arena) vk_completion_add_post(fence, arena_done, H.arena), H.arena = NULL;
     H.nreg = 0;
     U.on = 0, U.gen++;
 }

@@ -93,7 +93,7 @@ int vk_mesh_cs_alloc(uint64_t fence, VkDeviceSize size, VkBuffer *buf, VkDeviceS
     if (!cur || cur_fence != fence) {
         if (!(cur = calloc(1, sizeof *cur))) rt_fatal("vk: out of memory (mesh scratch)");
         cur_fence = fence;
-        vk_completion_add(fence, give_back, cur);
+        vk_completion_add_post(fence, give_back, cur);
     }
     MeshChunk *c = cur->n ? &cur->c[cur->n - 1] : NULL;
     if (!c || c->used + size > c->size) {

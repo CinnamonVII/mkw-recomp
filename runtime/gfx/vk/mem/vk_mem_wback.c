@@ -16,6 +16,9 @@
 // (vk_mem_merge.c).
 SRange *spend;
 int nspend;
+uint64_t spend_gen;
+static uint64_t spend_bloom[4];
+static int spend_bloom_dirty;
 static int cspend;
 static SRange *snew;                              // touch_lock: GPU writes noted while recording, not in spend yet
 static int nsnew, csnew;
@@ -54,14 +57,28 @@ static void spend_remove(uint64_t lo, uint64_t hi) {   // shadow_lock held
     if (spend[i].lazy) lazy_free(spend[i].lazy);
     else free(spend[i].mbase);
     spend[i] = spend[--nspend];
+    spend_gen++;
+    spend_bloom_dirty = 1;
+}
+
+int spend_may_overlap(uint64_t lo, uint64_t hi) {
+    if (!nspend || lo >= hi) return 0;
+    if (spend_bloom_dirty) {
+        memset(spend_bloom, 0, sizeof spend_bloom);
+        for (int i = 0; i < nspend; i++) spend_bloom_add(spend_bloom, spend[i].lo, spend[i].hi);
+        spend_bloom_dirty = 0;
+    }
+    return spend_bloom_any(spend_bloom, lo, hi);
 }
 
 // The recording threads note their writes under touch_lock only: under shadow_lock they waited for the early thread's
 // copies.
 void spend_take_locked(void) {
+    if (nsnew > 0) spend_gen++;
     for (int i = 0; i < nsnew; i++) {
         if (nspend == cspend) vk_mem_grow((void **)&spend, &cspend, sizeof *spend);
         spend[nspend++] = snew[i];
+        if (!spend_bloom_dirty) spend_bloom_add(spend_bloom, snew[i].lo, snew[i].hi);
         if (snew[i].merge) n_want++;
     }
     __atomic_store_n(&nsnew, 0, __ATOMIC_RELEASE);
@@ -90,6 +107,9 @@ void wback_reset(void) {
     nsnew = 0;
     plat_mutex_unlock(&touch_lock);
     nspend = nsdone = 0;
+    spend_gen++;
+    memset(spend_bloom, 0, sizeof spend_bloom);
+    spend_bloom_dirty = 0;
     __atomic_store_n(&sdone_n, 0, __ATOMIC_RELEASE);
     plat_mutex_unlock(&sdone_lock);
 }

@@ -468,6 +468,7 @@ void vk_sparse_tail_free(void *alloc);   // vk_defer_call target: vmaFreeMemory 
 int vk_sparse_is(VkImage img);   // 1: img is a sparse image made by vk_sparse_create
 // Tile slots live, slots that found no memory, tile blocks placed outside device-local memory (probe-vkmem, #63).
 void vk_sparse_counts(int64_t *slots, int64_t *failed, int64_t *host_blocks);
+int vk_sparse_has_pending(void);   // lock-free check before taking vk_queue_lock for vk_sparse_order(..., 2)
 void vk_sparse_binds_now(void);   // issues the pending binds (vk_upload_flush, before its batch)
 void vk_sparse_remap(uint64_t addr, uint64_t size);
 // A copy or a pass wrote the region (w == 0: the whole level) of img: counted when img is sparse.
@@ -817,12 +818,16 @@ void vk_pt_flush(uint64_t frame, uint64_t frames);   // the line now, over that 
 int vk_pt_enabled(void);                             // vk_pt_on's answer without starting it
 int vk_pt_draw_mode(void);                           // MKW_PASS_TIMING=draw: marks per draw, summed by program pair
 void vk_pt_draw(VkCommandBuffer cb, const GfxShader *a, const GfxShader *b);   // before a draw or dispatch, any place
-// Runs fn(arg) on the completion thread once fence is done on the GPU (event writes, counter reports, sync state).
+// Runs fn(arg) on the completion thread once fence is done on the GPU (event writes, counter reports, sync state),
+// before fence_wait sees the value as done.
 // Callbacks run in the order they were added, after those of earlier values; a value already done runs at once there.
 void vk_completion_add(uint64_t fence, void (*fn)(void *), void *arg);
-// MKW_REPLAY_PAR: while a list is set on a thread, its vk_completion_add calls go to the list instead, so the chunks
+// Same ordering, but runs after done advances and waiters are released (pure Vulkan/host resource recycling and
+// timestamp readbacks), keeping teardown off the nvnSyncWait critical path.
+void vk_completion_add_post(uint64_t fence, void (*fn)(void *), void *arg);
+// MKW_REPLAY_PAR: while a list is set on a thread, its vk_completion_add* calls go to the list instead, so the chunks
 // recorded on several threads hand their callbacks to the queue in op order (the caller adds each entry afterwards).
-typedef struct { uint64_t fence; void (*fn)(void *); void *arg; } VkCompletionEnt;
+typedef struct { uint64_t fence; void (*fn)(void *); void *arg; uint8_t post; } VkCompletionEnt;
 typedef struct { VkCompletionEnt *e; int n, cap; } VkCompletionList;
 void vk_completion_defer(VkCompletionList *l);   // NULL: add at once again
 // gfx_vulkan_backend (vk_backend.c): presents go to a present thread and run after the submissions made before them.

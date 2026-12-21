@@ -185,6 +185,10 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init);
 void init_image(Tex *e, VkCommandBuffer cb);
 VkResult vma_image(VkCtx *c, const VkImageCreateInfo *ci, const VmaAllocationCreateInfo *ai, VkImage *img,
                    VmaAllocation *alloc);   // in the texture pool when it fits
+int vk_tex_astc_bc1_on(void);
+int vk_tex_astc_is_bc1(const void *mem, uint64_t size, int bw, int bh);
+void vk_tex_set_bc1_hint(const void *mem, uint64_t size, int is_bc1);
+void vk_tex_clear_bc1_hint(void);
 
 // vk_tex_evict.c: released entries, eviction and the owned list
 void destroy_tex(Tex *e);
@@ -206,6 +210,8 @@ void make_fresh(Tex *e);
 void make_fresh_snap(Tex *e);
 void upload_again(Tex *e);
 void upload_first(Tex *e);   // vk_tex_prefetch.c: a new entry's first upload, on the prefetch thread   // uploads a CPU-written entry from its storage now (its depth twin's first fill)
+int vk_tex_batch_eligible(const Tex *e);
+void vk_tex_upload_batch(Tex **es, int n);
 void expand_rgb(int format, const uint8_t *src, uint8_t *dst, size_t n);
 void shrink_rgb(int format, const uint8_t *src, uint8_t *dst, size_t n);
 int storage_rewritten(const Tex *e, uint32_t since, uint32_t *now);

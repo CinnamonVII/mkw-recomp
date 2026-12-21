@@ -368,6 +368,7 @@ void mem_io_end(uint64_t a, uint64_t n) {
     if (i < IO_N) io[i].lo = io[i].hi = 0;
     else io_lost--;
     plat_mutex_unlock(&frz_lock);
+    mem_mark(a, n);   // kernel writes into guest memory bypass the lifted stores' RT_MARK (memory_marks.c)
 }
 
 // Before the kernel reads guest memory (a file write, a socket send, setsockopt): a trapped page (a read trap, an
