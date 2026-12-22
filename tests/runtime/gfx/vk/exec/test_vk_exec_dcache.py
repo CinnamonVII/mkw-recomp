@@ -23,6 +23,7 @@ SOURCE = ROOT / "runtime/gfx/vk/exec/vk_exec_dcache.c"
 HARNESS = r"""
 #include <assert.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,8 +72,14 @@ typedef struct { VkDevice device; } VkCtx;
 static VkCtx ctx = {1};
 static VkCtx *vk_ctx(void) { return &ctx; }
 static void rt_fatal(const char *f, ...) { (void)f; abort(); }
-static void rt_log(const char *f, ...) { (void)f; }
-static void vk_completion_add(uint64_t fence, void (*fn)(void *), void *arg) { (void)fence; retires++; fn(arg); }
+static char last_log[256];
+static void rt_log(const char *f, ...) {
+    va_list ap;
+    va_start(ap, f);
+    vsnprintf(last_log, sizeof last_log, f, ap);
+    va_end(ap);
+}
+static void vk_completion_add_post(uint64_t fence, void (*fn)(void *), void *arg) { (void)fence; retires++; fn(arg); }
 static void vkDestroyDescriptorPool(VkDevice d, VkDescriptorPool p, const void *a) { (void)d, (void)p, (void)a; }
 static VkResult vkCreateDescriptorPool(VkDevice d, const VkDescriptorPoolCreateInfo *ci, const void *a,
                                        VkDescriptorPool *out) {
@@ -118,6 +125,11 @@ int main(void) {
     assert(s3 != s1 && allocs == 2 && writes == 2 && retires == 1);
 
     vk_exec_draw_cache_log();
+    assert(strstr(last_log, "3 sets bound, 33.3 % found, 2 made") != NULL);
+    // After reset, a second log prints nothing (0 sets bound)
+    last_log[0] = 0;
+    vk_exec_draw_cache_log();
+    assert(last_log[0] == 0);
     puts("ok");
     return 0;
 }

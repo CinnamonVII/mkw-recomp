@@ -115,7 +115,7 @@ static void inherit_released(Tex *e, Tex *src) {
     e->wr_fence = vk_exec_recording_fence();
     if (!e->pub.mirrored) return;
     // Preserve the original render order and CPU baseline. Taking a new snapshot here could mask a newer CPU write.
-    e->gpu_dirty = 1;
+    tex_set_gpu_dirty(e, 1);
     e->gpu_gen = src->gpu_gen;
     e->gpu_base = src->gpu_base;
     src->gpu_base = NULL;
@@ -198,6 +198,7 @@ Tex *entry_of(const tex_t *t) {
         if (rel_src) destroy_idle(rel_src), replaced++;
         e->next_at = nvn_hm_get(&by_addr, &k.addr);
         nvn_hm_put(&by_addr, &k.addr, e);
+        tex_track_add(e);
         nvn_hm_put(&by_key, &k, e);
         tex_gen_bump(k.addr);
     }
@@ -284,7 +285,7 @@ static void gpu_written_locked(Tex *e) {
     uint64_t f = vk_exec_recording_fence();
     if (f > e->wr_fence) e->wr_fence = f;
     if (!e->pub.mirrored) return;
-    e->gpu_dirty = 1;
+    tex_set_gpu_dirty(e, 1);
     storage_rewritten(e, 0, &e->gpu_gen);   // CPU writes up to here are older than this one
     gpu_base_note(e);
     e->gpu_seq = ++gpu_writes;
@@ -304,7 +305,7 @@ void vk_texture_host_rewrote(uint64_t addr) {
     for (Tex *p = entries_at(addr); p; p = p->next_at) {
         if (p->released || !p->pub.mirrored || !p->pub.gpu_owned) continue;
         p->pub.gpu_owned = 0;
-        p->gpu_dirty = 0;
+        tex_set_gpu_dirty(p, 0);
         if (plat_inc32(&logged) <= 16)
             rt_log("vk: texture at %#llx (%ux%u fmt %#x flags %#x) takes its storage again over its GPU render",
                    (unsigned long long)addr, p->t.d.width, p->t.d.height, p->t.d.format, p->t.d.flags);
@@ -372,16 +373,51 @@ void vk_texture_release(const tex_t *t) {
 }
 
 void vk_texture_range_gone(uint64_t lo, uint64_t size, VmaAllocation alloc) {
+    if (!alloc) {
+        if (!size) return;
+        uint64_t b0 = lo >> TEX_BUCKET_SHIFT, b1 = (lo + size - 1) >> TEX_BUCKET_SHIFT;
+        if (b1 >= b0 && b1 - b0 < 64) {
+            int any = 0;
+            for (uint64_t b = b0; b <= b1; b++)
+                if (__atomic_load_n(&tex_addr_buckets[b & (TEX_BUCKETS - 1)], __ATOMIC_ACQUIRE) > 0) {
+                    any = 1;
+                    break;
+                }
+            if (!any) return;
+        }
+    } else if (!size && __atomic_load_n(&tex_bound_count, __ATOMIC_ACQUIRE) <= 0) {
+        return;
+    }
     lock();
     Tex **list = malloc(sizeof *list * (size_t)(by_key.n + 1));
     int n = 0;
     for (uint32_t i = 0; i < by_key.cap; i++) {
         Tex *e = by_key.vals[i];
-        if (e && ((e->key.addr >= lo && e->key.addr - lo < size) || (alloc && e->bound_to == alloc))) list[n++] = e;
+        if (e && ((size && e->key.addr >= lo && e->key.addr - lo < size) || (alloc && e->bound_to == alloc))) list[n++] = e;
     }
     // Through destroy_idle, like every other destruction: a pool finalized while the submission being recorded still
     // names one of its textures would otherwise free the image with only the parts already sent (destroy_tex's own
     // defer) and not the recording submission, whose draws and copies still use it.
+    for (int i = 0; i < n; i++) destroy_idle(list[i]);
+    free(list);
+    unlock();
+}
+
+void vk_texture_allocs_gone(const VmaAllocation *allocs, uint32_t nallocs) {
+    if (!nallocs || __atomic_load_n(&tex_bound_count, __ATOMIC_ACQUIRE) <= 0) return;
+    lock();
+    Tex **list = malloc(sizeof *list * (size_t)(by_key.n + 1));
+    int n = 0;
+    for (uint32_t i = 0; i < by_key.cap; i++) {
+        Tex *e = by_key.vals[i];
+        if (!e || !e->bound_to) continue;
+        for (uint32_t j = 0; j < nallocs; j++) {
+            if (e->bound_to == allocs[j]) {
+                list[n++] = e;
+                break;
+            }
+        }
+    }
     for (int i = 0; i < n; i++) destroy_idle(list[i]);
     free(list);
     unlock();

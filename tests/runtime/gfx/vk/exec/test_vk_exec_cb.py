@@ -135,3 +135,12 @@ def test_an_unchanged_stream_is_neither_resolved_nor_bound_again(out: list[str])
 
 def test_only_the_dirty_subrange_is_rebound(out: list[str]) -> None:
     assert out[-2:] == ["bind 3+3 0x6e", "subrange 0x6e 0x6e"]
+
+
+def test_cb_res_splits_written_pre_and_resources_post() -> None:
+    src = SOURCE.read_text(encoding="utf-8")
+    new_fn = srccut.function(SOURCE, "CbRes *cb_res_new(")
+    note_fn = srccut.function(SOURCE, "void note_written(")
+    assert "vk_completion_add_post(ex->fence, cb_done_resources, cur);" in new_fn
+    assert "if (!r->wb_queued) r->wb_queued = 1, vk_completion_add(ex->fence, cb_done_written, r);" in note_fn
+    assert "static void cb_done_written(" in src and "static void cb_done_resources(" in src

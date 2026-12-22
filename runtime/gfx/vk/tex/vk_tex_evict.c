@@ -92,6 +92,21 @@ int owned_lower(uint64_t a) {
     return lo;
 }
 
+static void owned_env_publish(void) {   // owned_lock held exclusively
+    uint32_t s = __atomic_load_n(&owned_env_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&owned_env_seq, s + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    uint64_t lo = UINT64_MAX, hi = 0;
+    if (nowned > 0) {
+        lo = owned[0]->pub.addr;
+        uint64_t last = owned[nowned - 1]->pub.addr;
+        hi = UINT64_MAX - last < max_owned ? UINT64_MAX : last + max_owned;
+    }
+    __atomic_store_n(&owned_env_min, lo, __ATOMIC_RELAXED);
+    __atomic_store_n(&owned_env_max, hi, __ATOMIC_RELAXED);
+    __atomic_store_n(&owned_env_seq, s + 2u, __ATOMIC_RELEASE);
+}
+
 void own_add(Tex *e) {
     if (e->listed) return;
     plat_mutex_lock(&owned_lock);
@@ -104,17 +119,20 @@ void own_add(Tex *e) {
     owned[i] = e;
     __atomic_store_n(&nowned, nowned + 1, __ATOMIC_RELEASE);
     if (e->t.L.size > max_owned) max_owned = e->t.L.size;
+    owned_env_publish();
     e->listed = 1;
     plat_mutex_unlock(&owned_lock);
 }
 
 static void own_remove(Tex *e) {
+    tex_set_gpu_dirty(e, 0);
     if (!e->listed) return;
     plat_mutex_lock(&owned_lock);
     for (int i = owned_lower(e->pub.addr); i < nowned && owned[i]->pub.addr == e->pub.addr; i++)
         if (owned[i] == e) {
             memmove(owned + i, owned + i + 1, sizeof *owned * (size_t)(nowned - i - 1));
             __atomic_store_n(&nowned, nowned - 1, __ATOMIC_RELEASE);
+            owned_env_publish();
             break;
         }
     e->listed = 0;
@@ -152,6 +170,7 @@ void destroy_tex(Tex *e) {
     own_remove(e);
     tex_gen_bump(e->key.addr);
     nvn_hm_del(&by_key, &e->key);
+    tex_track_sub(e);
     Tex *head = nvn_hm_get(&by_addr, &e->key.addr);
     if (head == e) {
         if (e->next_at) nvn_hm_put(&by_addr, &e->key.addr, e->next_at);

@@ -28,6 +28,13 @@
 #include "vk_antilag.h"
 #include "vk_reflex_frame.h"
 
+#define AL_HITCH_NS 80000000ull       // >= 80 ms frame-to-frame gap: reset driver IIR history so it does not decay over ~60 frames
+#define AL_SLEEP_CAP_NS 35000000ull   // >= 35 ms input-stage sleep: flush driver IIR history and back off
+#define AL_BACKOFF_BASE 120u          // frames paused after a sleep-cap trip (120 -> 300 -> 900)
+#define AL_BACKOFF_MID 300u
+#define AL_BACKOFF_MAX 900u
+#define AL_STRIKE_RESET 1800u         // clean frames before resetting sleep_strikes
+
 static struct {
     PFN_vkAntiLagUpdateAMD update;   // NULL: not available (no extension, or the driver gives no entry point)
     VkDevice dev;
@@ -36,6 +43,10 @@ static struct {
     int on;              // the mode the driver was last told
     uint64_t first;      // the first frame whose input stage was given since it went on: presents before it give none
     uint64_t frames;
+    uint64_t last_start_ns, resets;
+    uint64_t backoff_until;          // while id < backoff_until: paused after a sleep-cap trip (atomic for present/active)
+    uint64_t last_sleep_id;
+    uint32_t sleep_strikes;
 } A = {.cfg_seen = ~0u};
 
 // The two stages come from two threads with no lock around the driver call: the input stage may wait up to a frame,
@@ -62,7 +73,9 @@ void vk_al_init(void) {
     else
         rt_log("antilag: the driver has no VK_AMD_anti_lag: AMD Anti-Lag 2 unavailable");
     A.dev = c ? c->device : VK_NULL_HANDLE;
-    A.cfg_seen = ~0u, A.want = 0, A.frames = 0;
+    A.cfg_seen = ~0u, A.want = 0, A.frames = 0, A.last_start_ns = 0, A.resets = 0;
+    A.last_sleep_id = 0, A.sleep_strikes = 0;
+    __atomic_store_n(&A.backoff_until, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&A.on, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&A.update, f, __ATOMIC_RELEASE);
     __atomic_store_n(&closing, 0, __ATOMIC_SEQ_CST);
@@ -97,13 +110,57 @@ void vk_al_frame_start(uint64_t id) {
     }
     int on = __atomic_load_n(&A.on, __ATOMIC_ACQUIRE);
     if (A.want != on) {
-        if (!A.want) tell(VK_ANTI_LAG_MODE_OFF_AMD, 0, VK_ANTI_LAG_STAGE_INPUT_AMD, 0);   // once: the mode alone
-        else __atomic_store_n(&A.first, id, __ATOMIC_RELEASE);
+        if (!A.want) {
+            A.last_start_ns = 0, A.last_sleep_id = 0, A.sleep_strikes = 0;
+            __atomic_store_n(&A.backoff_until, 0, __ATOMIC_RELEASE);
+            tell(VK_ANTI_LAG_MODE_OFF_AMD, 0, VK_ANTI_LAG_STAGE_INPUT_AMD, 0);   // once: the mode alone
+        } else {
+            __atomic_store_n(&A.first, id, __ATOMIC_RELEASE);
+        }
         __atomic_store_n(&A.on, on = A.want, __ATOMIC_RELEASE);
         rt_log("antilag: AMD Anti-Lag 2 %s (frame %llu)", on ? "on" : "off", (unsigned long long)id);
     }
     if (on) {
+        uint64_t until = __atomic_load_n(&A.backoff_until, __ATOMIC_ACQUIRE);
+        if (until) {
+            if (id < until) {
+                A.last_start_ns = plat_now_ns();
+                leave();
+                return;
+            }
+            __atomic_store_n(&A.backoff_until, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&A.first, id, __ATOMIC_RELEASE);
+            A.last_start_ns = 0;
+        }
+        if (A.sleep_strikes && A.last_sleep_id && id > A.last_sleep_id && id - A.last_sleep_id >= AL_STRIKE_RESET)
+            A.sleep_strikes = 0;
+        uint64_t t0 = plat_now_ns();
+        if (A.last_start_ns && t0 > A.last_start_ns && t0 - A.last_start_ns >= AL_HITCH_NS) {
+            // Reset driver's IIR frame-time filter after a long stall so it does not decay over dozens of frames.
+            tell(VK_ANTI_LAG_MODE_OFF_AMD, 0, VK_ANTI_LAG_STAGE_INPUT_AMD, 0);
+            __atomic_store_n(&A.first, id, __ATOMIC_RELEASE);
+            if (++A.resets == 1 || A.resets % 32 == 0)
+                rt_log("antilag: reset after %.1f ms frame gap (%llu resets)", (t0 - A.last_start_ns) / 1e6,
+                       (unsigned long long)A.resets);
+        }
+        uint64_t p0 = perf_begin();
         tell(VK_ANTI_LAG_MODE_ON_AMD, 1, VK_ANTI_LAG_STAGE_INPUT_AMD, id);
+        perf_end(PERF_PACE, p0);
+        uint64_t t1 = plat_now_ns();
+        uint64_t slept = t1 > t0 ? t1 - t0 : 0;
+        if (slept >= AL_SLEEP_CAP_NS) {
+            // Pause Anti-Lag with escalating backoff instead of re-enabling on the very next frame (avoids 350+ reset loops).
+            uint32_t s = ++A.sleep_strikes;
+            uint32_t pause = s == 1 ? AL_BACKOFF_BASE : s == 2 ? AL_BACKOFF_MID : AL_BACKOFF_MAX;
+            A.last_sleep_id = id;
+            __atomic_store_n(&A.backoff_until, id + pause, __ATOMIC_RELEASE);
+            tell(VK_ANTI_LAG_MODE_OFF_AMD, 0, VK_ANTI_LAG_STAGE_INPUT_AMD, 0);
+            __atomic_store_n(&A.first, id + pause, __ATOMIC_RELEASE);
+            if (++A.resets == 1 || A.resets % 32 == 0)
+                rt_log("antilag: reset after %.1f ms driver sleep; paused %u frames (%llu resets)", slept / 1e6,
+                       pause, (unsigned long long)A.resets);
+        }
+        A.last_start_ns = t1;
         if (++A.frames % 3600 == 0) rt_log("antilag: %llu frames", (unsigned long long)A.frames);
     }
     leave();
@@ -112,9 +169,15 @@ void vk_al_frame_start(uint64_t id) {
 void vk_al_present(uint64_t id) {
     if (!id || !enter()) return;
     // only a frame whose input stage the driver was given: not one simulated before the setting went on
-    if (__atomic_load_n(&A.on, __ATOMIC_ACQUIRE) && id >= __atomic_load_n(&A.first, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&A.on, __ATOMIC_ACQUIRE) && !__atomic_load_n(&A.backoff_until, __ATOMIC_ACQUIRE) &&
+        id >= __atomic_load_n(&A.first, __ATOMIC_ACQUIRE))
         tell(VK_ANTI_LAG_MODE_ON_AMD, 1, VK_ANTI_LAG_STAGE_PRESENT_AMD, id);
     leave();
+}
+
+int vk_al_active(void) {
+    return __atomic_load_n(&A.update, __ATOMIC_ACQUIRE) != NULL && __atomic_load_n(&A.on, __ATOMIC_ACQUIRE) != 0 &&
+           __atomic_load_n(&A.backoff_until, __ATOMIC_ACQUIRE) == 0;
 }
 
 void vk_al_shutdown(void) {
@@ -134,5 +197,7 @@ void vk_al_shutdown(void) {
     }
     __atomic_store_n(&A.update, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&A.on, 0, __ATOMIC_RELEASE);
+    A.last_start_ns = 0, A.last_sleep_id = 0, A.sleep_strikes = 0;
+    __atomic_store_n(&A.backoff_until, 0, __ATOMIC_RELEASE);
     A.dev = VK_NULL_HANDLE;
 }

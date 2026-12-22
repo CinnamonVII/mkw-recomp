@@ -256,7 +256,7 @@ void views_release(VkExec *ex) {
     if (!l) rt_fatal("vk: out of memory");
     l->n = ex->nviews;
     for (int i = 0; i < ex->nviews; i++) l->v[i] = ((ViewEnt *)ex->views)[i].view;
-    vk_completion_add(ex->fence, free_views, l);
+    vk_completion_add_post(ex->fence, free_views, l);
     ex->nviews = 0;
 }
 

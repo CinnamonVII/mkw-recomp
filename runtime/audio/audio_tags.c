@@ -26,7 +26,42 @@ typedef struct { uintptr_t start, end; int cat; } Range;
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static Range *ranges;
 static int count, cap;
+static uint32_t tag_seq;                           // even = stable, odd = updating (seqlock for tag_min/tag_max/count)
+static uintptr_t tag_min = UINTPTR_MAX, tag_max;   // lockless envelope of ranges[] for untagged reads/writes
 static uint64_t copies[AUDIO_CAT_COUNT];   // memcpys that carried a tag, per category (MKW_TRACE=audio)
+
+static inline int tag_envelope_miss_point(uintptr_t addr) {
+    uint32_t s1 = __atomic_load_n(&tag_seq, __ATOMIC_ACQUIRE);
+    if (s1 & 1u) return 0;
+    int c = __atomic_load_n(&count, __ATOMIC_RELAXED);
+    uintptr_t lo = __atomic_load_n(&tag_min, __ATOMIC_RELAXED);
+    uintptr_t hi = __atomic_load_n(&tag_max, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&tag_seq, __ATOMIC_RELAXED) != s1) return 0;
+    return !c || addr < lo || addr >= hi;
+}
+
+static inline int tag_envelope_disjoint(uintptr_t addr, uintptr_t end) {
+    uint32_t s1 = __atomic_load_n(&tag_seq, __ATOMIC_ACQUIRE);
+    if (s1 & 1u) return 0;
+    int c = __atomic_load_n(&count, __ATOMIC_RELAXED);
+    uintptr_t lo = __atomic_load_n(&tag_min, __ATOMIC_RELAXED);
+    uintptr_t hi = __atomic_load_n(&tag_max, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&tag_seq, __ATOMIC_RELAXED) != s1) return 0;
+    return !c || end <= lo || addr >= hi;
+}
+
+static inline int tag_copy_envelope_miss(uintptr_t src, uintptr_t dst, uintptr_t end) {
+    uint32_t s1 = __atomic_load_n(&tag_seq, __ATOMIC_ACQUIRE);
+    if (s1 & 1u) return 0;
+    int c = __atomic_load_n(&count, __ATOMIC_RELAXED);
+    uintptr_t lo = __atomic_load_n(&tag_min, __ATOMIC_RELAXED);
+    uintptr_t hi = __atomic_load_n(&tag_max, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&tag_seq, __ATOMIC_RELAXED) != s1) return 0;
+    return !c || ((src < lo || src >= hi) && (end <= lo || dst >= hi));
+}
 
 uint64_t audio_tag_copies(int cat) { return cat >= 0 && cat < AUDIO_CAT_COUNT ? __atomic_load_n(&copies[cat], __ATOMIC_RELAXED) : 0; }
 
@@ -85,7 +120,8 @@ int audio_tag_bars(const uint8_t *p, uint64_t n) {
 }
 
 void audio_tag_copy(uintptr_t dst, uintptr_t src, uint64_t n) {
-    if (!__atomic_load_n(&count, __ATOMIC_RELAXED)) return;   // nothing tagged yet: a racy look is enough
+    if (!n || dst + n < dst) return;
+    if (tag_copy_envelope_miss(src, dst, dst + (uintptr_t)n)) return;
     int cat = audio_tag_at(src);
     if (cat != AUDIO_CAT_UNTAGGED) __atomic_add_fetch(&copies[cat], 1, __ATOMIC_RELAXED);
     audio_tag_write(dst, n, cat);
@@ -110,7 +146,8 @@ static int first_after(uintptr_t addr) {
 void audio_tag_write(uintptr_t addr, uint64_t n, int cat) {
     if (!n || addr + n < addr) return;
     uintptr_t end = addr + (uintptr_t)n;
-    if (cat == AUDIO_CAT_UNTAGGED) {   // the usual case, any other file: a shared look, as reads run on many threads
+    if (cat == AUDIO_CAT_UNTAGGED) {   // the usual case, any other file: lockless seqlock envelope check before shared lock
+        if (tag_envelope_disjoint(addr, end)) return;
         plat_mutex_lock_shared(&lock);
         int i = first_after(addr), clear = i < count && ranges[i].start < end;
         plat_mutex_unlock_shared(&lock);
@@ -140,19 +177,27 @@ void audio_tag_write(uintptr_t addr, uint64_t n, int cat) {
     }
     memmove(ranges + i + k, ranges + j, (size_t)(count - j) * sizeof *ranges);
     memcpy(ranges + i, put, (size_t)k * sizeof *ranges);
-    count += grow;
+    int ncount = count + grow;
     // merge with same-category neighbours that touch (a stream's next chunk)
-    int lo = i > 0 ? i - 1 : 0, hi = i + k < count ? i + k : count - 1;
+    int lo = i > 0 ? i - 1 : 0, hi = i + k < ncount ? i + k : ncount - 1;
     for (int a = hi; a > lo; a--)
         if (ranges[a - 1].end == ranges[a].start && ranges[a - 1].cat == ranges[a].cat) {
             ranges[a - 1].end = ranges[a].end;
-            memmove(ranges + a, ranges + a + 1, (size_t)(count - a - 1) * sizeof *ranges);
-            count--;
+            memmove(ranges + a, ranges + a + 1, (size_t)(ncount - a - 1) * sizeof *ranges);
+            ncount--;
         }
+    uint32_t s = __atomic_load_n(&tag_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&tag_seq, s + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&tag_min, ncount > 0 ? ranges[0].start : UINTPTR_MAX, __ATOMIC_RELAXED);
+    __atomic_store_n(&tag_max, ncount > 0 ? ranges[ncount - 1].end : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&count, ncount, __ATOMIC_RELAXED);
+    __atomic_store_n(&tag_seq, s + 2u, __ATOMIC_RELEASE);
     plat_mutex_unlock(&lock);
 }
 
 int audio_tag_at(uintptr_t addr) {
+    if (tag_envelope_miss_point(addr)) return AUDIO_CAT_UNTAGGED;
     plat_mutex_lock_shared(&lock);
     int i = first_after(addr), cat = i < count && ranges[i].start <= addr ? ranges[i].cat : AUDIO_CAT_UNTAGGED;
     plat_mutex_unlock_shared(&lock);

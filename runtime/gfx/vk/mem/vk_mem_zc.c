@@ -33,13 +33,19 @@ typedef struct {
     VkDeviceMemory mem;
     uint64_t *guest;     // per page: the guest page it was last put at, 0 never
     uint16_t *refs;      // per page: the pool records bound to it
-    uint32_t npages, next;   // next: where the last allocation ended
+    uint32_t npages, next, pinned_pages;   // next: where the last allocation ended; pinned_pages: pages with refs > 0
 } Arena;
 
 static PlatMutex z_lock = PLAT_MUTEX_INIT;   // after pool_lock; a leaf besides gen_lock's stamp
+static PlatMutex warm_lock = PLAT_MUTEX_INIT; // leaf lock guarding spare arena pre-warmer state (after z_lock)
+static PlatEvent warm_ev;
+static PlatThread *warm_thread;
+static int warm_started, warm_stop, spare_ready;
+static Arena spare;
 static Arena arenas[ARENAS];
 static int narenas;
-static int dead;                        // an arena could not be made: no further tries
+static int dead;                        // an arena could not be made: no further tries (atomic)
+static int zc_state = -1;               // -1 unresolved, 0 off, 1 on (atomic)
 static int64_t live_n, live_bytes, swapped_n, reused_n, refused_n;
 static PFN_vkGetMemoryFdPropertiesKHR p_fd_props;
 
@@ -57,30 +63,31 @@ static VkBuffer zc_buffer(VkCtx *c, uint64_t n) {
     return vkCreateBuffer(c->device, &bi, NULL, &b) == VK_SUCCESS ? b : VK_NULL_HANDLE;
 }
 
-// z_lock held. A new arena of at least n bytes, or NULL (said once).
-static Arena *arena_new(VkCtx *c, uint64_t n) {
+// Builds a complete arena with NO locks held (plat_shared_open + vkAllocateMemory can stall 10-300 ms).
+static int arena_build(VkCtx *c, uint64_t size, Arena *out, const char **why_out, int *type_out) {
     const char *why = "too many arenas";
-    if (dead || narenas == ARENAS) return NULL;
-    Arena *a = &arenas[narenas];
-    *a = (Arena){0};
-    uint64_t size = n > ARENA_BYTES ? n : ARENA_BYTES;
+    *out = (Arena){0};
     VkBuffer probe = VK_NULL_HANDLE;
-    if (!plat_shared_open(size, &a->s, &why)) goto fail;
-    a->npages = (uint32_t)(size / PG);
-    a->guest = calloc(a->npages, sizeof *a->guest);
-    a->refs = calloc(a->npages, sizeof *a->refs);
-    if (!a->guest || !a->refs) rt_fatal("vk: out of memory for a shared arena");
-    if (!p_fd_props)
-        p_fd_props = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(c->device, "vkGetMemoryFdPropertiesKHR");
+    if (!plat_shared_open(size, &out->s, &why)) goto fail;
+    out->npages = (uint32_t)(size / PG);
+    out->guest = calloc(out->npages, sizeof *out->guest);
+    out->refs = calloc(out->npages, sizeof *out->refs);
+    if (!out->guest || !out->refs) rt_fatal("vk: out of memory for a shared arena");
+    PFN_vkGetMemoryFdPropertiesKHR fd_props = __atomic_load_n(&p_fd_props, __ATOMIC_ACQUIRE);
+    if (!fd_props) {
+        fd_props = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(c->device, "vkGetMemoryFdPropertiesKHR");
+        __atomic_store_n(&p_fd_props, fd_props, __ATOMIC_RELEASE);
+    }
     VkMemoryFdPropertiesKHR fp = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
     VkMemoryRequirements req;
     why = "the driver does not know the dma-buf";
-    if (!p_fd_props || p_fd_props(c->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, a->s.dmabuf, &fp) != VK_SUCCESS)
+    if (!fd_props || fd_props(c->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, out->s.dmabuf, &fp) != VK_SUCCESS)
         goto fail;
     why = "no buffer over it";
     if (!(probe = zc_buffer(c, size))) goto fail;
     vkGetBufferMemoryRequirements(c->device, probe, &req);
     vkDestroyBuffer(c->device, probe, NULL);
+    probe = VK_NULL_HANDLE;
     // Cached on the CPU (the game reads what the GPU writes) and in the GPU's caches: RADV also offers its
     // device-coherent type, uncached on the GPU.
     int type = -1;
@@ -94,29 +101,131 @@ static Arena *arena_new(VkCtx *c, uint64_t n) {
     why = "no cached coherent memory type for it";
     if (type < 0 || req.alignment > PG || req.size > size) goto fail;
     VkImportMemoryFdInfoKHR im = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
-                                  .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, .fd = a->s.dmabuf};
+                                  .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, .fd = out->s.dmabuf};
     VkMemoryAllocateFlagsInfo fl;
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = vk_bda_chain(&im, &fl), .allocationSize = size,
                                .memoryTypeIndex = (uint32_t)type};
     why = "the driver refused the import";
-    if (vkAllocateMemory(c->device, &ai, NULL, &a->mem) != VK_SUCCESS) goto fail;
-    a->s.dmabuf = -1;   // the driver's now
-    narenas++;
-    if (narenas <= 2 || !(narenas & (narenas - 1)))
-        rt_log("mem: zero-copy pools: %d arenas (newest %.0f MiB, memory type %d)", narenas, size / 1048576.0, type);
-    return a;
+    if (vkAllocateMemory(c->device, &ai, NULL, &out->mem) != VK_SUCCESS) goto fail;
+    out->s.dmabuf = -1;   // the driver's now
+    if (type_out) *type_out = type;
+    return 1;
 fail:
+    if (probe) vkDestroyBuffer(c->device, probe, NULL);
+    plat_shared_close(&out->s);
+    free(out->guest), free(out->refs);
+    *out = (Arena){0};
+    if (why_out) *why_out = why;
+    return 0;
+}
+
+static void arena_destroy(VkCtx *c, Arena *a) {
+    if (a->mem && c && c->device) vkFreeMemory(c->device, a->mem, NULL);
     plat_shared_close(&a->s);
     free(a->guest), free(a->refs);
     *a = (Arena){0};
-    if (n > ARENA_BYTES) {   // udmabuf's size limit (64 MiB by default) or a refusal of this one: the rest go on
-        static int said;
-        if (said++ < 4) rt_log("mem: zero-copy: no arena of %.0f MiB (%s): a shadow copy of that pool", size / 1048576.0, why);
+}
+
+// z_lock held. Installs a pre-built arena into arenas[].
+static Arena *arena_install(VkCtx *c, Arena *built, int type) {
+    int idx = __atomic_load_n(&narenas, __ATOMIC_RELAXED);
+    if (idx >= ARENAS) {
+        arena_destroy(c, built);
         return NULL;
     }
-    rt_log("mem: zero-copy pools stop here (%s): shadow copies from now on (%d arenas)", why, narenas);
-    dead = 1;
-    return NULL;
+    arenas[idx] = *built;
+    *built = (Arena){0};
+    int n = idx + 1;
+    __atomic_store_n(&narenas, n, __ATOMIC_RELEASE);
+    if (n <= 2 || !(n & (n - 1)))
+        rt_log("mem: zero-copy pools: %d arenas (newest %.0f MiB, memory type %d)", n, arenas[idx].s.size / 1048576.0,
+               type);
+    return &arenas[idx];
+}
+
+static void warm_main(void *arg) {
+    (void)arg;
+    plat_thread_background();
+    plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
+    for (;;) {
+        plat_mutex_lock(&warm_lock);
+        int stop = warm_stop, have = spare_ready;
+        plat_mutex_unlock(&warm_lock);
+        if (stop) return;
+        if (have || __atomic_load_n(&dead, __ATOMIC_ACQUIRE) || __atomic_load_n(&narenas, __ATOMIC_ACQUIRE) >= ARENAS) {
+            plat_event_wait(&warm_ev);
+            continue;
+        }
+        VkCtx *c = vk_ctx();
+        if (!c || !c->device) return;
+        Arena built;
+        const char *why = NULL;
+        int type = -1;
+        if (!arena_build(c, ARENA_BYTES, &built, &why, &type)) {
+            rt_log("mem: zero-copy pools stop here (%s): shadow copies from now on (%d arenas)", why,
+                   __atomic_load_n(&narenas, __ATOMIC_ACQUIRE));
+            __atomic_store_n(&dead, 1, __ATOMIC_RELEASE);
+            continue;
+        }
+        plat_mutex_lock(&warm_lock);
+        if (warm_stop || spare_ready) {
+            plat_mutex_unlock(&warm_lock);
+            arena_destroy(c, &built);
+        } else {
+            spare = built;
+            spare_ready = 1;
+            plat_mutex_unlock(&warm_lock);
+        }
+    }
+}
+
+static void warm_ensure(void) {
+    plat_mutex_lock(&warm_lock);
+    if (!warm_started && !warm_stop && !__atomic_load_n(&dead, __ATOMIC_ACQUIRE)) {
+        plat_event_init(&warm_ev, 0, 0);
+        warm_thread = plat_thread_new(warm_main, NULL, "vk zc warm");
+        warm_started = warm_thread != NULL;
+        if (warm_started) plat_event_set(&warm_ev);
+    } else if (warm_started && !spare_ready) {
+        plat_event_set(&warm_ev);
+    }
+    plat_mutex_unlock(&warm_lock);
+}
+
+// z_lock held. Takes the pre-warmed spare if available, else builds synchronously.
+static Arena *arena_new(VkCtx *c, uint64_t n) {
+    if (__atomic_load_n(&dead, __ATOMIC_ACQUIRE) || __atomic_load_n(&narenas, __ATOMIC_RELAXED) == ARENAS) return NULL;
+    if (n <= ARENA_BYTES) {
+        plat_mutex_lock(&warm_lock);
+        if (spare_ready) {
+            Arena taken = spare;
+            spare = (Arena){0};
+            spare_ready = 0;
+            plat_event_set(&warm_ev);
+            plat_mutex_unlock(&warm_lock);
+            return arena_install(c, &taken, 5);
+        }
+        plat_mutex_unlock(&warm_lock);
+    }
+    uint64_t size = n > ARENA_BYTES ? n : ARENA_BYTES;
+    Arena built;
+    const char *why = NULL;
+    int type = -1;
+    if (!arena_build(c, size, &built, &why, &type)) {
+        if (n > ARENA_BYTES) {   // udmabuf's size limit (64 MiB by default) or a refusal of this one: the rest go on
+            static int said;
+            if (said++ < 4)
+                rt_log("mem: zero-copy: no arena of %.0f MiB (%s): a shadow copy of that pool", size / 1048576.0, why);
+            return NULL;
+        }
+        rt_log("mem: zero-copy pools stop here (%s): shadow copies from now on (%d arenas)", why,
+               __atomic_load_n(&narenas, __ATOMIC_RELAXED));
+        __atomic_store_n(&dead, 1, __ATOMIC_RELEASE);
+        return NULL;
+    }
+    Arena *a = arena_install(c, &built, type);
+    if (a) warm_ensure();
+    return a;
 }
 
 // z_lock held: n contiguous free pages of an arena, from where its last allocation ended.
@@ -137,7 +246,7 @@ static int fit(Arena *a, uint32_t n, uint32_t *at) {
 static Arena *arena_alloc(VkCtx *c, uint64_t bytes, uint32_t *at) {
     uint32_t n = (uint32_t)(bytes / PG);
     for (int i = 0; i < narenas; i++)
-        if (arenas[i].npages >= n && fit(&arenas[i], n, at)) return &arenas[i];
+        if (arenas[i].npages - arenas[i].pinned_pages >= n && fit(&arenas[i], n, at)) return &arenas[i];
     Arena *a = arena_new(c, bytes);
     return a && fit(a, n, at) ? a : NULL;
 }
@@ -157,17 +266,27 @@ static Arena *already(uint64_t lo, uint64_t hi, uint32_t *at) {
 }
 
 static int zc_on(const VkCtx *c) {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = cfg_get("MKW_UDMABUF");
-        int want = e && !strcmp(e, "1");
-        if (e && *e && !want && strcmp(e, "0")) rt_log("mem: MKW_UDMABUF=%s is not 0 or 1: 0", e);
-        on = want && c->has_dma_buf;
+    int st = __atomic_load_n(&zc_state, __ATOMIC_ACQUIRE);
+    if (st >= 0) return st;
+    if (!c || !c->device) return 0;   // do not latch 0 before device initialization
+    const char *e = cfg_get("MKW_UDMABUF");
+    int is_auto = !e || !*e || !strcmp(e, "auto");
+    int want = 0;
+    if (is_auto) want = c->has_dma_buf && c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    else if (!strcmp(e, "1")) want = 1;
+    else if (strcmp(e, "0")) rt_log("mem: MKW_UDMABUF=%s is not 0, 1 or auto: 0", e);
+    int on = want && c->has_dma_buf;
+    if (__atomic_compare_exchange_n(&zc_state, &st, on, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         if (want && !on) rt_log("mem: MKW_UDMABUF: the driver has no VK_EXT_external_memory_dma_buf");
-        if (on) rt_log("mem: zero-copy pools on (MKW_UDMABUF): the GPU uses the game's own pages");
+        if (on)
+            rt_log("mem: zero-copy pools on (MKW_UDMABUF%s): the GPU uses the game's own pages",
+                   is_auto ? "=auto on integrated GPU" : "");
+        return on;
     }
-    return on;
+    return st;
 }
+
+int vk_mem_zc_active(void) { return !__atomic_load_n(&dead, __ATOMIC_ACQUIRE) && zc_on(vk_ctx()); }
 
 // pool_lock held exclusively (lazy_back).
 int zc_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
@@ -176,6 +295,7 @@ int zc_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
     if (n > ZC_MAX) goto refuse;
     for (int i = 0; i < pool_index.n; i++) {   // a page has one place: no other pool with storage may hold it
         const PoolRec *o = pool_index.e[i].buf;
+        if (o->lo >= hi) break;   // pool_index is sorted by lo
         if (o->key != r->key && o->kind == POOL_IMPORT && o->buf && o->import_lo < hi && o->import_hi > lo) goto refuse;
     }
     VkBuffer buf = zc_buffer(c, n);
@@ -190,7 +310,10 @@ int zc_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
     int ok = a && vkBindBufferMemory(c->device, buf, a->mem, at * PG) == VK_SUCCESS &&
              (reuse || mem_share(lo, hi, &a->s, at * PG));
     if (ok) {
-        for (uint32_t k = 0; k < n / PG; k++) a->refs[at + k]++, a->guest[at + k] = lo + k * PG;
+        for (uint32_t k = 0; k < n / PG; k++) {
+            if (!a->refs[at + k]++) a->pinned_pages++;
+            a->guest[at + k] = lo + k * PG;
+        }
         live_n++, live_bytes += (int64_t)n;
         if (reuse) reused_n++;
         else swapped_n++;
@@ -213,7 +336,8 @@ refuse:
 void zc_release(PoolRec *r) {   // its buffer is gone
     plat_mutex_lock(&z_lock);
     Arena *a = &arenas[r->zc - 1];
-    for (uint64_t k = 0; k < (r->import_hi - r->import_lo) / PG; k++) a->refs[r->zc_at + k]--;
+    for (uint64_t k = 0; k < (r->import_hi - r->import_lo) / PG; k++)
+        if (!--a->refs[r->zc_at + k]) a->pinned_pages--;
     live_n--, live_bytes -= (int64_t)(r->import_hi - r->import_lo);
     plat_mutex_unlock(&z_lock);
     r->zc = 0;
@@ -244,7 +368,29 @@ void zc_log(uint64_t frame) {
 }
 
 void zc_shutdown(VkCtx *c) {   // the device goes: every pool's buffer is gone
+    PlatThread *t = NULL;
+    plat_mutex_lock(&warm_lock);
+    warm_stop = 1;
+    if (warm_started) {
+        t = warm_thread;
+        warm_thread = NULL;
+        warm_started = 0;
+        plat_event_set(&warm_ev);
+    }
+    plat_mutex_unlock(&warm_lock);
+    if (t) plat_thread_join(t);
+    plat_mutex_lock(&warm_lock);
+    if (spare_ready) {
+        Arena s = spare;
+        spare = (Arena){0};
+        spare_ready = 0;
+        plat_mutex_unlock(&warm_lock);
+        arena_destroy(c, &s);
+    } else {
+        plat_mutex_unlock(&warm_lock);
+    }
     for (int i = 0; i < narenas; i++)
         if (arenas[i].mem) vkFreeMemory(c->device, arenas[i].mem, NULL), arenas[i].mem = VK_NULL_HANDLE;
-    narenas = 0, dead = 1;   // the guest keeps the pages; a device made again gets shadow copies
+    __atomic_store_n(&narenas, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&dead, 1, __ATOMIC_RELEASE);   // the guest keeps the pages; a device made again gets shadow copies
 }

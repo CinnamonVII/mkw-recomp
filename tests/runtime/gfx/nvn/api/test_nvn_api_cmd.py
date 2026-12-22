@@ -97,8 +97,11 @@ static void rt_fatal(const char *f, ...) {
 static int seqwatch_probe(void) { return 0; }
 static uint64_t plat_now_ns(void) { return 0; }
 static int fake_rc_on, fake_subw_on, fake_rs_on;
+static int nvn_rf_flag;
 static int subw_ops_seen;
 static int nvn_rc_on(void) { return fake_rc_on; }
+static inline int nvn_rc_fast_on(void) { return fake_rc_on; }
+static inline int nvn_rf_fast_on(void) { return nvn_rf_flag; }
 static void nvn_rc_begin(const void *cmd) { (void)cmd; }
 static void nvn_rc_inline(const void *cmd, uint64_t handle) { (void)cmd, (void)handle; }
 static void nvn_rc_end(const void *cmd, const uint8_t *copy) { (void)cmd, (void)copy; }
@@ -152,6 +155,21 @@ static int cmd_copy_def_list(uint64_t handle, const uint32_t **offs, uint32_t *n
 static uint64_t cmd_copy_touch(uint64_t handle, uint64_t now, const char *what) {
     (void)now, (void)what;
     return ((const FakeCopyPrefix *)(uintptr_t)handle - 1)->bytes;
+}
+static uint64_t cmd_copy_touch_info(uint64_t handle, uint64_t now, const char *what, const uint32_t **def_offs,
+                                    uint32_t *def_n, int *def_valid) {
+    (void)now, (void)what;
+    const FakeCopyPrefix *pf = (const FakeCopyPrefix *)(uintptr_t)handle - 1;
+    *def_offs = pf->def_offs;
+    *def_n = pf->def_n;
+    *def_valid = (int)pf->def_valid;
+    return pf->bytes;
+}
+static void cmd_copy_touch_batch(const uint64_t *handles, int n, uint64_t now, const char *what, uint64_t *bytes_out) {
+    for (int i = 0; i < n; i++) {
+        uint64_t b = cmd_copy_touch(handles[i], now, what);
+        if (bytes_out) bytes_out[i] = b;
+    }
 }
 static uintptr_t base;   // addresses printed relative to it
 static int quiet_copies;
@@ -316,7 +334,12 @@ static void test_def_offs_and_resolve_case(void) {
     ind_args[0] = 42;
     nvn_sub_sp_reports = nvn_sub_reports = nvn_sub_events = nvn_sub_waits = 0;
     nvn_sub_nevop = 0;
+    nvn_sub_ndst = 0;
+    early_watch = 1;
     int nd_parent = resolve_deferred((const uint8_t *)(uintptr_t)h_parent, 0);
+    early_watch = 0;
+    // OP_REPORT_COUNTER x2 (type=1 -> SAMPLES_PASSED) must be captured by early_op via def_offs fast path.
+    if (nvn_sub_ndst != 0) printf("unexpected ndst %d\n", nvn_sub_ndst);
 
     // Inspect the second inlined copy's bind_handles & draw_idx_ind via offs[4] and offs[5]
     const p_bind_handles *bh2 = (const p_bind_handles *)(const void *)((const uint8_t *)(uintptr_t)h_parent + offs[4] + 8);
@@ -409,7 +432,7 @@ def exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "memory.inc": srccut.between(
             SOURCE, "NVN_API(nvnCommandBufferAddCommandMemory)", "// NVNboolean nvnCommandBufferIsRecording"
         ),
-        "inline.inc": srccut.between(SOURCE, "static void inline_recording(", "// void nvnCommandBufferCopyBufferToBuffer"),
+        "inline.inc": srccut.between(SOURCE, "static void inline_recording_body(", "// void nvnCommandBufferCopyBufferToBuffer"),
         "push.inc": srccut.between(SOURCE, "#define PUSH_STAGE_CS", "// ---------- submit"),
         "submit.inc": srccut.between(SOURCE, "static uint64_t def_reads", "void nvn_submit_prepare("),
     }
@@ -506,9 +529,14 @@ def test_every_deferred_op_recorder_calls_cmd_def_note() -> None:
         "OP_BIND_TEX",
         "OP_BIND_IMG",
         "OP_BIND_SAMP",
+        "OP_COPY_B2B",
+        "OP_COPY_T2B",
+        "OP_CLEAR_BUF",
+        "OP_UPDATE_UB",
+        "OP_BIND_SSBO",
     }
     api_dir = ROOT / "runtime/gfx/nvn/api"
-    pat = re.compile(r"\bREC(?:N)?(?:_RAW)?\([^,]+,\s*(OP_[A-Z0-9_]+)\b")
+    pat = re.compile(r"\b(?:cmd_rec_raw|REC(?:N)?(?:_RAW)?)\([^,]+,\s*(OP_[A-Z0-9_]+)\b")
     missing = []
     seen = set()
     for cfile in sorted(api_dir.glob("*.c")):
@@ -522,10 +550,13 @@ def test_every_deferred_op_recorder_calls_cmd_def_note() -> None:
                 window = "\n".join(lines[idx : idx + 8])
                 if "cmd_def_note(" not in window:
                     missing.append(f"{cfile.name}:{idx + 1} ({op})")
-    # OP_BIND_TEX / OP_BIND_IMG / OP_BIND_SAMP are recorded via rec_bind_handles(o, op, ...)
+    # OP_BIND_TEX / OP_BIND_IMG / OP_BIND_SAMP are recorded via bind_handles / bind_one_handle;
+    # OP_BIND_SSBO is recorded via bind_buffer / bind_buffers.
     state_text = (api_dir / "nvn_api_state.c").read_text(encoding="utf-8")
     assert "cmd_def_note(" in srccut.function(api_dir / "nvn_api_state.c", "static void bind_handles(")
-    for op in ("OP_BIND_TEX", "OP_BIND_IMG", "OP_BIND_SAMP"):
+    assert "cmd_def_note(" in srccut.function(api_dir / "nvn_api_state.c", "static void bind_buffer(")
+    assert "cmd_def_note(" in srccut.function(api_dir / "nvn_api_state.c", "static void bind_buffers(")
+    for op in ("OP_BIND_TEX", "OP_BIND_IMG", "OP_BIND_SAMP", "OP_BIND_SSBO"):
         if op in state_text:
             seen.add(op)
     assert not missing, f"deferred op recorder(s) missing cmd_def_note: {missing}"

@@ -82,6 +82,7 @@ static int vk_mem_vram(uint64_t *used, uint64_t *b, int *exact) { *used = 0, *ex
 static void vmaGetAllocationInfo(void *vma, VmaAllocation a, VmaAllocationInfo *vi) { (void)vma; vi->size = ((Tex *)a)->t.L.size; }
 static void own_remove(Tex *e) { (void)e; }
 static void tex_gen_bump(uint64_t a) { (void)a; }
+static void tex_track_sub(const Tex *e) { (void)e; }
 static void nvn_hm_del(void *m, const void *k) {   // nvn_hmap takes its keys as bytes
     if (m != &by_key) return;
     for (uint32_t i = 0; i < by_key.cap; i++)

@@ -233,7 +233,7 @@ NVN_API(nvnCommandBufferBeginRecording) {
     (void)cmd_rec_raw(o, OP_BEGIN, 0);
     o->hw_used -= 8;   // BEGIN and END have no hardware equivalent
     o->hw_start = o->hw_used;
-    nvn_rc_begin(o);
+    if (__builtin_expect(nvn_rc_fast_on(), 0)) nvn_rc_begin(o);
     if (seqwatch_probe())   // MKW_PROBE: when each recording starts and ends against its submit
         rt_log("nvn: probe begin recording on %p at %.3f ms", (void *)o, (double)plat_now_ns() / 1e6);
     if (!o->game_size) memory_event(c, o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, MIN_COMMAND_SIZE);
@@ -265,7 +265,7 @@ NVN_API(nvnCommandBufferEndRecording) {
     }
     o->ctl_used += CTL_PER_RECORDING;
     cmd_copy_add(by_command, lo, hi, copy);
-    nvn_rc_end(o, copy);
+    if (__builtin_expect(nvn_rc_fast_on(), 0)) nvn_rc_end(o, copy);
     if (seqwatch_probe()) {   // MKW_PROBE: the recording's draws and end time, against its submit
         int draws = 0;
         for (const op_hdr *h = (const op_hdr *)(const void *)copy; h->op != OP_END && h->size >= 8; h = nvn_op_next(h))
@@ -283,19 +283,16 @@ NVN_API(nvnCommandBufferIsRecording) { ret_x(c, cmd_of(c)->recording != 0); }
 // so a handle may be gone by the time the caller is submitted. Deferred binds stay deferred. A copy is OP_BEGIN, its
 // records and OP_END (flatten_recording checked them), so the records go over as one block; usage grows by the same
 // bytes as record by record.
-static void inline_recording(cmd_t *o, uint64_t handle, const char *what) {
-    if (!handle) rt_fatal("nvn: %s with a null handle", what);
-    uint64_t bytes = cmd_copy_touch(handle, nvn_submit_count(), what);
+static void inline_recording_body(cmd_t *o, uint64_t handle, uint64_t bytes, const uint32_t *coffs, uint32_t cn,
+                                  int def_valid) {
     if (bytes <= 16) return;
-    nvn_rc_inline(o, handle);
-    nvn_rf_call(handle);   // MKW_REC_CENSUS=fixed
+    if (__builtin_expect(nvn_rc_fast_on(), 0)) nvn_rc_inline(o, handle);
+    if (__builtin_expect(nvn_rf_fast_on(), 0)) nvn_rf_call(handle);   // MKW_REC_CENSUS=fixed
     size_t body = (size_t)bytes - 16;
     if (__builtin_expect(!o->seg || o->cur + body + CMD_OP_RESERVE > o->end, 0)) cmd_reserve_slow(o, body);
     size_t base = (size_t)(o->cur - o->seg);
     memcpy(o->cur, (const uint8_t *)(uintptr_t)handle + 8, body);
-    const uint32_t *coffs = NULL;
-    uint32_t cn = 0;
-    if (cmd_copy_def_list(handle, &coffs, &cn)) {
+    if (def_valid) {
         if (cn) {
             if (o->def_n + cn > o->def_cap) cmd_def_grow(o, o->def_n + cn);
             // Called copy offsets are relative to its OP_BEGIN (offset 0); body starts at offset 8 and lands at `base`.
@@ -303,13 +300,15 @@ static void inline_recording(cmd_t *o, uint64_t handle, const char *what) {
             for (uint32_t i = 0; i < cn; i++) o->def_offs[o->def_n++] = coffs[i] + shift;
         }
     } else {
-        // Fallback for copies without a prebuilt side-list: scan the inlined body for submit-time ops.
+        // Fallback for copies without a prebuilt side-list: scan the inlined body for submit-time / early-watch ops.
         for (size_t off = base; off < base + body;) {
             op_hdr h;
             memcpy(&h, o->seg + off, sizeof h);
             if (h.size < 8) break;
             if (h.op == OP_REPORT_COUNTER || h.op == OP_SIGNAL_EVENT || h.op == OP_WAIT_EVENT ||
-                h.op == OP_DRAW_IDX_IND || h.op == OP_BIND_TEX || h.op == OP_BIND_IMG || h.op == OP_BIND_SAMP)
+                h.op == OP_DRAW_IDX_IND || h.op == OP_BIND_TEX || h.op == OP_BIND_IMG || h.op == OP_BIND_SAMP ||
+                h.op == OP_COPY_B2B || h.op == OP_COPY_T2B || h.op == OP_CLEAR_BUF || h.op == OP_UPDATE_UB ||
+                h.op == OP_BIND_SSBO)
                 cmd_def_note(o, o->seg + off + 8);
             off += h.size;
         }
@@ -318,18 +317,50 @@ static void inline_recording(cmd_t *o, uint64_t handle, const char *what) {
     o->hw_used += body;
     o->last_rec = 0;
 }
+
+static void inline_recording_known(cmd_t *o, uint64_t handle, uint64_t bytes) {
+    const uint32_t *coffs = NULL;
+    uint32_t cn = 0;
+    int valid = cmd_copy_def_list(handle, &coffs, &cn);
+    inline_recording_body(o, handle, bytes, coffs, cn, valid);
+}
+
+static void inline_recordings(cmd_t *o, int n, const uint64_t *h, const char *what) {
+    if (n <= 0) return;
+    if (n == 1) {
+        if (!h[0]) rt_fatal("nvn: %s with a null handle", what);
+        const uint32_t *coffs = NULL;
+        uint32_t cn = 0;
+        int valid = 0;
+        uint64_t bytes = cmd_copy_touch_info(h[0], nvn_submit_count(), what, &coffs, &cn, &valid);
+        inline_recording_body(o, h[0], bytes, coffs, cn, valid);
+        return;
+    }
+    for (int i = 0; i < n; i++)
+        if (!h[i]) rt_fatal("nvn: %s with a null handle", what);
+    uint64_t bbuf[64];
+    uint64_t *bytes = n <= 64 ? bbuf : malloc((size_t)n * sizeof *bytes);
+    if (!bytes) {
+        for (int i = 0; i < n; i++)
+            inline_recording_known(o, h[i], cmd_copy_touch(h[i], nvn_submit_count(), what));
+        return;
+    }
+    cmd_copy_touch_batch(h, n, nvn_submit_count(), what, bytes);
+    size_t total = 0;
+    for (int i = 0; i < n; i++)
+        if (bytes[i] > 16) total += (size_t)bytes[i] - 16;
+    if (total && __builtin_expect(!o->seg || o->cur + total + CMD_OP_RESERVE > o->end, 0))
+        cmd_reserve_slow(o, total);
+    for (int i = 0; i < n; i++) inline_recording_known(o, h[i], bytes[i]);
+    if (bytes != bbuf) free(bytes);
+}
+
 // void nvnCommandBuffer{Call,Copy}Commands(NVNcommandBuffer *cmd, int n, const NVNcommandHandle *handles)
 NVN_API(nvnCommandBufferCallCommands) {
-    cmd_t *o = cmd_of(c);
-    int n = (int)arg_x(c, 1);
-    const uint64_t *h = arg_p(c, 2);
-    for (int i = 0; i < n; i++) inline_recording(o, h[i], "CallCommands");
+    inline_recordings(cmd_of(c), (int)arg_x(c, 1), arg_p(c, 2), "CallCommands");
 }
 NVN_API(nvnCommandBufferCopyCommands) {
-    cmd_t *o = cmd_of(c);
-    int n = (int)arg_x(c, 1);
-    const uint64_t *h = arg_p(c, 2);
-    for (int i = 0; i < n; i++) inline_recording(o, h[i], "CopyCommands");
+    inline_recordings(cmd_of(c), (int)arg_x(c, 1), arg_p(c, 2), "CopyCommands");
 }
 
 // ---------- CommandBuffer: commands with CPU-visible results (performed by the back end in GPU order)
@@ -354,7 +385,10 @@ NVN_API(nvnCommandBufferReportCounter) {
 // void nvnCommandBufferCopyBufferToBuffer(NVNcommandBuffer *cmd, NVNbufferAddress src, NVNbufferAddress dst,
 // size_t size, int flags)
 NVN_API(nvnCommandBufferCopyBufferToBuffer) {
-    *REC_RAW(cmd_of(c), OP_COPY_B2B, p_copy_b2b) = (p_copy_b2b){arg_x(c, 1), arg_x(c, 2), arg_x(c, 3)};
+    cmd_t *o = cmd_of(c);
+    p_copy_b2b *r = REC_RAW(o, OP_COPY_B2B, p_copy_b2b);
+    *r = (p_copy_b2b){arg_x(c, 1), arg_x(c, 2), arg_x(c, 3)};
+    cmd_def_note(o, r);
 }
 // void nvnCommandBufferUpdateUniformBuffer(NVNcommandBuffer *cmd, NVNbufferAddress buffer, size_t buffer_size,
 // ptrdiff_t offset, size_t size, const void *data): the data is copied at record time (the caller may change it
@@ -363,10 +397,12 @@ NVN_API(nvnCommandBufferUpdateUniformBuffer) {
     uint64_t dst = arg_x(c, 1) + arg_x(c, 3), n = arg_x(c, 4);
     const void *data = arg_p(c, 5);
     if (n > (16u << 20)) rt_fatal("nvn: UpdateUniformBuffer of %#llx bytes", (unsigned long long)n);
-    p_update_ub *r = cmd_rec_raw(cmd_of(c), OP_UPDATE_UB, offsetof(p_update_ub, data) + n);
+    cmd_t *o = cmd_of(c);
+    p_update_ub *r = cmd_rec_raw(o, OP_UPDATE_UB, offsetof(p_update_ub, data) + n);
     r->dst = dst;
     r->size = n;
     memcpy(r->data, data, n);
+    cmd_def_note(o, r);
 }
 
 // void nvnCommandBufferPush{Graphics,Compute}Constants[Deferred](NVNcommandBuffer *cmd, int stage, ptrdiff_t offset,
@@ -541,7 +577,7 @@ static int resolve_deferred(const uint8_t *p, int depth) {   // returns the defe
     int ew = early_watch, subw = nvn_subw_on(), rs = nvn_rs_on(), rc = nvn_rc_on();
     // Fast path: when no full-stream diagnostic is active, iterate only the recorded submit-time op offsets instead
     // of scanning 3-7 MiB of ops on the game thread.
-    if (depth == 0 && !ew && !subw && !rs) {
+    if (depth == 0 && !subw && !rs) {
         const uint32_t *offs;
         uint32_t n;
         if (cmd_copy_def_list((uint64_t)(uintptr_t)p, &offs, &n)) {
@@ -550,6 +586,7 @@ static int resolve_deferred(const uint8_t *p, int depth) {   // returns the defe
                 const uint8_t *op_p = p + offs[i];
                 op_hdr h;
                 memcpy(&h, op_p, sizeof h);
+                if (ew) early_op(h.op, op_p + 8);
                 nd += resolve_submit_op(op_p, h.op, rc);
             }
             return nd;
@@ -598,7 +635,7 @@ void nvn_submit_prepare(const uint64_t *handles, int n) {
     nvn_sub_ndst = 0, early_watch = mem_early_on();
     nvn_subw_begin();
     uint64_t now = cmd_submit_next();
-    for (int i = 0; i < n; i++) cmd_copy_touch(handles[i], now, "QueueSubmitCommands");
+    cmd_copy_touch_batch(handles, n, now, "QueueSubmitCommands", NULL);
     uint64_t r0 = def_reads, c0 = def_changed;
     for (int i = 0; i < n; i++) resolve_deferred((const uint8_t *)(uintptr_t)handles[i], 0);
     nvn_rs_end();

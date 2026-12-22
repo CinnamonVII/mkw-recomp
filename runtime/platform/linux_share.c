@@ -34,21 +34,24 @@
 static uint8_t **at;          // per guest page its view (PlatShared.map), NULL when the page is the reservation's own;
                               // mapped lazily: only the pages touched cost memory
 static int64_t nshared;       // pages shared now: the poke's and decommit's fast way out
+static int dev = -2;
+static PlatOnce share_once;
+
+static void share_init(void *arg) {
+    (void)arg;
+    dev = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+    if (dev >= 0) at = plat_mem_alloc(PS_LIMIT / PG * sizeof *at);
+}
 
 int plat_shared_open(uint64_t size, PlatShared *s, const char **why) {
     // Guest pages swap in one at a time: a host page larger than 4 KiB would take its neighbours along (plat_page_size)
     if (plat_page_size() != PG) return *why = "host pages are larger than 4 KiB", 0;
-    static int dev = -2;
-    if (dev == -2) dev = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+    plat_once(&share_once, share_init, NULL);
     if (dev < 0) {
         *why = "/dev/udmabuf cannot be opened";
         return 0;
     }
-    if (!at) {
-        void *p = plat_mem_alloc(PS_LIMIT / PG * sizeof *at);
-        if (!p) return *why = "no address space for the page table", 0;
-        at = p;
-    }
+    if (!at) return *why = "no address space for the page table", 0;
     *s = (PlatShared){.memfd = -1, .dmabuf = -1, .size = size};
     s->memfd = (int)syscall(SYS_memfd_create, "mkw guest shared", (unsigned)(MFD_CLOEXEC | MFD_ALLOW_SEALING));
     if (s->memfd < 0 || ftruncate(s->memfd, (off_t)size) || fcntl(s->memfd, F_ADD_SEALS, F_SEAL_SHRINK)) {

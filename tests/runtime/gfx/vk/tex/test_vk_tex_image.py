@@ -15,6 +15,8 @@ real source and built against a stand-in Vulkan (the names the cuts use, no head
   RGBX8_SRGB -> RGBX8), while compressed sRGB formats (BC7_SRGB) keep their own format.
 - image_never_fits: an image larger than every heap fails without the out-of-memory relief (#1244: an RX 580's 22.9 GB
   terrain array with sparse images off trimmed every texture and waited for the GPU each frame, 3 fps).
+- vma_image: without a custom texture pool, tries VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT pinned to the preferred
+  memory type first before falling back to an unrestricted vmaCreateImage.
 
 Usage: uv run pytest tests/runtime/gfx/vk/tex/test_vk_tex_image.py
 """
@@ -354,3 +356,94 @@ def test_image_never_fits(tmp_path: Path, need: int, heaps: list[int], expected:
     cut = {"never_fits.inc": srccut.function(SOURCE, "static int image_never_fits(")}
     exe = srccut.build(tmp_path, NEVER_FITS, cut, flags=("-std=gnu11", "-Wall", "-Werror"))
     assert srccut.run(exe, str(need), *(str(h) for h in heaps)).stdout.strip() == expected
+
+
+VMA_IMAGE_HARNESS = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef int VkResult;
+typedef void *VmaPool, *VkImage, *VmaAllocation;
+typedef struct { int dummy; } VkImageCreateInfo;
+typedef struct {
+    void *pool;
+    uint32_t flags;
+    uint32_t memoryTypeBits;
+    float priority;
+} VmaAllocationCreateInfo;
+typedef struct { void *vma; } VkCtx;
+
+enum {
+    VK_SUCCESS = 0,
+    VK_ERROR_OUT_OF_DEVICE_MEMORY = -2,
+    VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT = 1 << 0,
+    VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT = 1 << 1,
+    TEX_PLACE_RT = 1,
+    TEX_PLACE_POOL = 2,
+    TEX_PLACE_DEFAULT = 3,
+};
+
+static VmaPool tex_pool;
+static uint32_t tex_pool_type;
+static _Thread_local int tl_rt, tl_place;
+static VmaPool rt_pool(VkCtx *c, uint32_t t) { (void)c, (void)t; return NULL; }
+static uint64_t rt_block;
+static uint64_t image_bytes(VkCtx *c, const VkImageCreateInfo *ci) { (void)c, (void)ci; return 0; }
+static float rt_priority(void) { return 0.9f; }
+
+static int fail_first;
+static int calls;
+static VkResult vmaFindMemoryTypeIndexForImageInfo(void *vma, const VkImageCreateInfo *ci,
+                                                  const VmaAllocationCreateInfo *ai, uint32_t *out) {
+    (void)vma, (void)ci, (void)ai;
+    *out = 3;
+    return VK_SUCCESS;
+}
+static VkResult vmaCreateImage(void *vma, const VkImageCreateInfo *ci, const VmaAllocationCreateInfo *ai,
+                               VkImage *img, VmaAllocation *alloc, void *info) {
+    (void)vma, (void)ci, (void)img, (void)alloc, (void)info;
+    calls++;
+    printf("call%d flags=%u mask=%u\n", calls, ai->flags, ai->memoryTypeBits);
+    if (fail_first && calls == 1) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    return VK_SUCCESS;
+}
+
+#include "vma_image.inc"
+
+int main(int argc, char **argv) {
+    fail_first = argc > 1 ? atoi(argv[1]) : 0;
+    VkCtx c = {0};
+    VkImageCreateInfo ci = {0};
+    VmaAllocationCreateInfo ai = {0};
+    VkImage img = NULL;
+    VmaAllocation alloc = NULL;
+    VkResult r = vma_image(&c, &ci, &ai, &img, &alloc);
+    (void)tl_place;
+    printf("ret=%d calls=%d\n", r, calls);
+    return 0;
+}
+"""
+
+
+def test_vma_image_tries_suballoc_before_dedicated(tmp_path: Path) -> None:
+    """Without a custom texture pool, vma_image tries NEVER_ALLOCATE_BIT pinned to the preferred type first so VMA
+    does not fall back to a slow per-image dedicated vkAllocateMemory when existing blocks have room."""
+    cut = {"vma_image.inc": srccut.function(SOURCE, "VkResult vma_image(")}
+    exe = srccut.build(tmp_path, VMA_IMAGE_HARNESS, cut, flags=("-std=gnu11", "-Wall", "-Werror"))
+    assert srccut.run(exe, "0").stdout.splitlines() == [
+        "call1 flags=2 mask=8",  # NEVER_ALLOCATE_BIT (2) pinned to type 3 (1u << 3 == 8)
+        "ret=0 calls=1",
+    ]
+    assert srccut.run(exe, "1").stdout.splitlines() == [
+        "call1 flags=2 mask=8",  # existing blocks full: fall back to unrestricted vmaCreateImage
+        "call2 flags=0 mask=0",
+        "ret=0 calls=2",
+    ]
+
+
+def test_bc1_hint_helpers_and_consumption() -> None:
+    src = SOURCE.read_text(encoding="utf-8")
+    assert "void vk_tex_set_bc1_hint(" in src and "void vk_tex_clear_bc1_hint(" in src
+    assert "bc1_hint.valid && bc1_hint.mem == t->mem && bc1_hint.size == t->L.size" in src
+    assert "bc1_hint.valid = 0;" in src

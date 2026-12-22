@@ -66,7 +66,7 @@ static void write_back_hits(Tex **hit, int k) {
                                        .depth = is3d ? (int)mip(d->depth, nl) : 1};
                 if (region_of(&e->t, &v, &w->r, 0, 0, &w->g) && image_read_record(e, &w->g, &w->r, &w->rd)) n++;
             }
-        if (n == n0) e->gpu_dirty = 0;   // nothing of it can be read back (ASTC, packed depth-stencil)
+        if (n == n0) tex_set_gpu_dirty(e, 0);   // nothing of it can be read back (ASTC, packed depth-stencil)
     }
     if (!n) {
         free(rs);
@@ -79,7 +79,7 @@ static void write_back_hits(Tex **hit, int k) {
         WbRead *w = &rs[i];
         if (!still_listed(w->e, w->addr)) continue;   // destroyed meanwhile
         w->ok = !rewritten_since_gpu(w->e);
-        if (w->e->gpu_seq == w->seq) w->e->gpu_dirty = 0;   // else a newer render, recorded meanwhile, goes back later
+        if (w->e->gpu_seq == w->seq) tex_set_gpu_dirty(w->e, 0);   // else a newer render, recorded meanwhile, goes back later
     }
     for (int i = 0; i < n; i++) {
         WbRead *w = &rs[i];
@@ -110,8 +110,20 @@ size_t vk_texture_texel_span(const tex_t *t, const view_t *v, const NVNcopyRegio
     return (size_t)(g.nz - 1) * g.img + (g.hb - 1) * g.row + g.wb;
 }
 
+static inline int owned_env_disjoint(uint64_t addr, uint64_t size) {
+    if (addr + size < addr) return 0;
+    uint32_t s1 = __atomic_load_n(&owned_env_seq, __ATOMIC_ACQUIRE);
+    if (s1 & 1u) return 0;
+    uint64_t lo = __atomic_load_n(&owned_env_min, __ATOMIC_RELAXED);
+    uint64_t hi = __atomic_load_n(&owned_env_max, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&owned_env_seq, __ATOMIC_RELAXED) != s1) return 0;
+    return addr + size <= lo || addr >= hi;
+}
+
 int vk_texture_cpu_stale(uint64_t addr, uint64_t size) {
-    if (!size || !__atomic_load_n(&nowned, __ATOMIC_ACQUIRE)) return 0;
+    if (!size || __atomic_load_n(&owned_dirty_n, __ATOMIC_ACQUIRE) <= 0) return 0;
+    if (owned_env_disjoint(addr, size)) return 0;
     plat_mutex_lock_shared(&owned_lock);
     int dirty = owned_dirty(addr, size, NULL);
     plat_mutex_unlock_shared(&owned_lock);
@@ -145,7 +157,7 @@ void vk_texture_write_back(uint64_t addr, uint64_t size) {
     if (!hit) rt_fatal("vk: out of memory for a texture write-back");
     int n = owned_dirty(addr, size, hit), k = 0;   // owned[] cannot change while tex_lock is held
     for (int i = 0; i < n; i++) {
-        if (rewritten_since_gpu(hit[i])) hit[i]->gpu_dirty = 0;
+        if (rewritten_since_gpu(hit[i])) tex_set_gpu_dirty(hit[i], 0);
         else hit[k++] = hit[i];
     }
     for (int i = 1; i < k; i++)
@@ -194,7 +206,7 @@ void vk_texture_write_back_small(uint64_t fence) {
     if (later) __atomic_store_n(&small_pending, 1, __ATOMIC_RELEASE);
     int k = 0;
     for (int i = 0; i < n; i++) {
-        if (rewritten_since_gpu(hit[i])) hit[i]->gpu_dirty = 0;
+        if (rewritten_since_gpu(hit[i])) tex_set_gpu_dirty(hit[i], 0);
         else hit[k++] = hit[i];
     }
     for (int i = 1; i < k; i++)

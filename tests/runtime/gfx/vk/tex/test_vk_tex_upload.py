@@ -190,3 +190,195 @@ def test_hash_without_a_write_watch(exe: Path) -> None:
     assert run(exe, TEST_NO_WATCH="1") == "ok 1"  # on by default where the watch is missing (#241)
     assert run(exe, TEST_NO_WATCH="1", MKW_TEX_HASH_UNTRACKED="0") == "ok 0"
     assert run(exe, MKW_TEX_HASH_UNTRACKED="1") == "ok 1"
+
+
+BATCH_HARNESS = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define UP_BAND (128u << 10)
+#define UP_PAR_MIN (512ull << 10)
+#define UP_CHUNK (8ull << 20)
+#define UP_FLUSH (32ull << 20)
+#define NVN_TEXTURE_TARGET_3D 3
+#define VK_IMAGE_TYPE_1D 0
+#define VK_IMAGE_LAYOUT_GENERAL 1
+#define VK_PIPELINE_STAGE_2_COPY_BIT 1
+#define VK_ACCESS_2_TRANSFER_WRITE_BIT 2
+#define ALL_RW 0, 0
+#define PERF_TEX 0
+#define PERF_ASTC 1
+#define PERF_CNT_TEX_UP 2
+#define PERF_CNT_TEX_REUP 3
+#define TT_FLUSH 0
+#define TT_STAGE 1
+#define TT_DESW 2
+#define TT_ASTC 3
+#define TT_ASTC_CPU 4
+#define TT_ASTC_REG 5
+#define TT_ASTC_CALLS 6
+#define VK_NULL_HANDLE 0
+
+typedef uint64_t VkBuffer, VkCommandBuffer, VkDeviceSize, VkImage;
+typedef struct { uint32_t aspect, mip, layer, count; } VkImageSubresourceLayers;
+typedef struct { uint32_t width, height, depth; } VkExtent3D;
+typedef struct {
+    VkDeviceSize bufferOffset; uint32_t bufferRowLength, bufferImageHeight;
+    VkImageSubresourceLayers imageSubresource; VkExtent3D imageExtent;
+} VkBufferImageCopy;
+typedef struct { uint64_t src; uint32_t w, h, slices, level, layer, layers; } VkAstcRegion;
+typedef struct { uint32_t width, height, depth, format, target; } nvn_texdesc;
+typedef struct { nvn_texdesc d; const void *mem; struct { uint64_t size; } L; } tex_t;
+typedef struct { uint32_t flags; } pool_t;
+typedef struct {
+    struct { uint64_t addr; VkImage image; uint32_t aspect, type, levels, layers, drop; int mirrored, gpu_owned, astc_store; } pub;
+    struct { int astc_bw, astc_bh, astc_srgb, astc_bc7, expand_rgb; } f;
+    tex_t t;
+    uint64_t texpre_ticket;
+    struct { VkImage image; } dtwin;
+    int uploaded, released;
+    uint32_t n_up, wt_n, checked, seen;
+    uint8_t pf;
+} Tex;
+
+static uint64_t trace_addr = 0, n_uploads = 0, n_reuploads = 0, g_glyph_addr = 0;
+static uint32_t submit_epoch = 3, g_glyph_gen = 0;
+static int g_glyph_known = 0, tex_tt_on = 0, rt_trace = 0, RT_TRACE_PERF = 1;
+static int64_t tex_tt[8];
+static uint8_t staging[16 << 20], mem_buf[4096];
+static int n_par_calls, n_barriers, n_copies, n_astc_rec, n_flushes;
+
+static const char *cfg_get(const char *k) { (void)k; return NULL; }
+static void rt_fatal(const char *fmt, ...) { (void)fmt; abort(); }
+static void log_limited(volatile int32_t *n, const char *fmt, ...) { (void)n, (void)fmt; }
+static void rt_log(const char *fmt, ...) { (void)fmt; }
+static uint32_t mip(uint32_t v, unsigned lv) { v >>= lv; return v ? v : 1; }
+static int nvn_tex_is_linear(const nvn_texdesc *d) { return d->format == 0x99; }
+static int nvn_fmt_bpb(uint32_t fmt, int *bw, int *bh) {
+    if (fmt == 0x80) { *bw = *bh = 4; return 16; }   // ASTC 4x4
+    if (fmt == 0x25) { *bw = *bh = 1; return 4; }    // RGBA8
+    return 0;
+}
+static int vk_astc_gpu(void) { return 1; }
+enum { VK_ASTC_CHECK = 9 };
+static int vk_astc_mode(void) { return 1; }
+static int vk_texpre_on(void) { return 0; }
+static uint64_t perf_begin(void) { return 0; }
+static void perf_end(int k, uint64_t t) { (void)k, (void)t; }
+static void perf_count(int k) { (void)k; }
+static uint64_t tt_begin(void) { return 0; }
+static void tt_end(int k, uint64_t t) { (void)k, (void)t; }
+static uint64_t plat_now_ns(void) { return 0; }
+static int32_t plat_inc32(volatile int32_t *p) { return ++(*p); }
+static void mem_spill_thaw(uint64_t a, uint64_t b) { (void)a, (void)b; }
+static void vk_tex_dup_note(const Tex *e) { (void)e; }
+static void vk_upload_flush_over(uint64_t b) { (void)b; n_flushes++; }
+static VkCommandBuffer vk_upload_begin_staging(uint64_t sz, VkBuffer *sb, void **stg) {
+    (void)sz;
+    *sb = 11, *stg = staging;
+    return 22;
+}
+static void vk_upload_end(void) {}
+static int nvn_deswizzle_rows(const nvn_texdesc *d, uint32_t lv, uint32_t ly, const void *src, void *dst, size_t pitch,
+                              uint32_t r0, uint32_t r1, uint32_t *all) {
+    (void)d, (void)lv, (void)ly, (void)src, (void)dst, (void)pitch, (void)r0, (void)r1;
+    if (all) *all = 64;   // banded: 64 block rows
+    return 0;
+}
+static int nvn_deswizzle(const nvn_texdesc *d, uint32_t lv, uint32_t ly, const void *src, void *dst, size_t pitch) {
+    (void)d, (void)lv, (void)ly, (void)src, (void)dst, (void)pitch;
+    return 0;
+}
+static void tex_par_for(uint32_t n, void (*fn)(void *, uint32_t), void *ctx) {
+    n_par_calls++;
+    for (uint32_t i = 0; i < n; i++) fn(ctx, i);
+}
+static int vk_pool_diag_on(void) { return 0; }
+static const pool_t *nvn_pool_find(uint64_t a, uint64_t n) { (void)a, (void)n; return NULL; }
+static void vk_pool_diag_note(uint32_t f, int k, uint64_t n) { (void)f, (void)k, (void)n; }
+static int glyphs_apply(uint64_t a, uint32_t f, uint32_t w, uint32_t h, void *dst, uint32_t rb) {
+    (void)a, (void)f, (void)w, (void)h, (void)dst, (void)rb;
+    return 0;
+}
+static uint32_t glyphs_generation(void) { return 0; }
+static void barrier(VkCommandBuffer cb, int s, int sa, int d, int da) { (void)cb, (void)s, (void)sa, (void)d, (void)da; n_barriers++; }
+static void vkCmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer sb, VkImage im, int lay, uint32_t n, const VkBufferImageCopy *r) {
+    (void)cb, (void)sb, (void)im, (void)lay, (void)n, (void)r;
+    n_copies++;
+}
+static VkDeviceSize region_in_bytes(const VkAstcRegion *r, uint32_t bw, uint32_t bh) {
+    return (VkDeviceSize)((r->w + bw - 1) / bw) * ((r->h + bh - 1) / bh) * r->slices * 16;
+}
+static void vk_astc_store_next(uint32_t w, uint32_t h) { (void)w, (void)h; }
+static int vk_astc_record(VkCommandBuffer cb, VkBuffer sb, uint64_t tot, const VkAstcRegion *ar, int n, int bw, int bh,
+                          int srgb, VkImage img, uint32_t asp, int bc7, VkBuffer rb) {
+    (void)cb, (void)sb, (void)tot, (void)ar, (void)n, (void)bw, (void)bh, (void)srgb, (void)img, (void)asp, (void)bc7, (void)rb;
+    n_astc_rec++;
+    return 1;
+}
+static void note_storage(Tex *e) { (void)e; }
+
+#include "batch.inc"
+
+static Tex make_tex(uint64_t addr, uint32_t w, uint32_t h, uint32_t fmt, uint64_t sz, int astc) {
+    Tex e = {0};
+    e.pub.addr = addr, e.pub.image = addr + 1, e.pub.type = 1, e.pub.levels = 1, e.pub.layers = 1, e.pub.mirrored = 1;
+    e.t.d = (nvn_texdesc){w, h, 1, fmt, 0};
+    e.t.mem = mem_buf;
+    e.t.L.size = sz;
+    if (astc) e.f.astc_bw = e.f.astc_bh = 4;
+    return e;
+}
+
+int main(void) {
+    Tex ok_t = make_tex(0x1000, 128, 128, 0x25, 65536, 0);
+    Tex big_t = make_tex(0x2000, 1024, 1024, 0x25, 1024 * 1024, 0);
+    Tex lin_t = make_tex(0x3000, 64, 64, 0x99, 16384, 0);
+    Tex up_t = ok_t; up_t.uploaded = 1;
+    assert(vk_tex_batch_eligible(&ok_t) == 1);
+    assert(vk_tex_batch_eligible(&big_t) == 0);
+    assert(vk_tex_batch_eligible(&lin_t) == 0);
+    assert(vk_tex_batch_eligible(&up_t) == 1);   // dirty small re-uploads batch too
+
+    // 3 non-ASTC small textures (2 first-time + 1 re-upload; 3 * 64 KiB = 192 KiB >= 128 KiB):
+    // 1 tex_par_for, 1 barrier pair (2 barriers), 3 copies, accurate upload vs re-upload counters.
+    Tex a = make_tex(0x1000, 128, 128, 0x25, 65536, 0);
+    Tex b = make_tex(0x2000, 128, 128, 0x25, 65536, 0);
+    Tex c = make_tex(0x3000, 128, 128, 0x25, 65536, 0);
+    c.uploaded = 1;
+    Tex *list[3] = {&a, &b, &c};
+    vk_tex_upload_batch(list, 3);
+    assert(n_par_calls == 1 && n_barriers == 2 && n_copies == 3 && n_astc_rec == 0 && n_uploads == 2 && n_reuploads == 1);
+    assert(a.uploaded == 1 && b.uploaded == 1 && c.uploaded == 1);
+    assert(a.checked == submit_epoch && b.checked == submit_epoch && c.checked == submit_epoch);
+
+    // Mix of 2 non-ASTC + 1 ASTC: 1 barrier pair for non-ASTC (2) + 1 bracketed pair for ASTC (2) = 4 barriers
+    Tex d = make_tex(0x4000, 128, 128, 0x25, 65536, 0);
+    Tex e = make_tex(0x5000, 128, 128, 0x25, 65536, 0);
+    Tex f = make_tex(0x6000, 128, 128, 0x80, 16384, 1);
+    Tex *mix[3] = {&d, &e, &f};
+    n_par_calls = n_barriers = n_copies = n_astc_rec = 0;
+    vk_tex_upload_batch(mix, 3);
+    assert(n_par_calls == 1 && n_barriers == 4 && n_copies == 2 && n_astc_rec == 1 && n_uploads == 5 && n_reuploads == 1);
+    assert(n_flushes == 2 && g_glyph_addr == 0 && g_glyph_gen == 0);
+    puts("ok");
+    return 0;
+}
+"""
+
+
+def test_batch_eligible_and_upload_batch(tmp_path: Path) -> None:
+    cut = srccut.between(SOURCE, "// Shared deswizzle perf counters", "static void upload_(Tex *e) {")
+    exe = srccut.build(
+        tmp_path,
+        BATCH_HARNESS,
+        {"batch.inc": cut},
+        name="batch_upload",
+        flags=("-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function"),
+    )
+    r = srccut.run(exe)
+    assert r.returncode == 0 and r.stdout == "ok\n", r.stdout + r.stderr

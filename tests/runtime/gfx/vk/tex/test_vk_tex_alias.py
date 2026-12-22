@@ -180,9 +180,24 @@ static void nvn_hm_put(void *m, const void *k, Tex *v) {
         if (heads[i].a == *(const uint64_t *)k) { heads[i].h = v; return; }
     heads[nheads].a = *(const uint64_t *)k, heads[nheads++].h = v;
 }
+#define TEX_BUCKET_SHIFT 20
+#define TEX_BUCKETS 2048
+static volatile int32_t tex_addr_buckets[TEX_BUCKETS];
+static volatile int32_t tex_bound_count;
+static inline void tex_track_add(const Tex *e) {
+    __atomic_add_fetch(&tex_addr_buckets[(e->key.addr >> TEX_BUCKET_SHIFT) & (TEX_BUCKETS - 1)], 1, __ATOMIC_RELEASE);
+    if (e->bound_to) __atomic_add_fetch(&tex_bound_count, 1, __ATOMIC_RELEASE);
+}
+static inline void tex_track_sub(const Tex *e) {
+    __atomic_sub_fetch(&tex_addr_buckets[(e->key.addr >> TEX_BUCKET_SHIFT) & (TEX_BUCKETS - 1)], 1, __ATOMIC_RELEASE);
+    if (e->bound_to) __atomic_sub_fetch(&tex_bound_count, 1, __ATOMIC_RELEASE);
+}
+static int lock_calls;
+static void lock_count(void) { lock_calls++; }
+#define lock() lock_count()
 static void unlink_tex(Tex *e) {
     for (uint32_t i = 0; i < by_key.cap; i++)
-        if (vals[i] == e) vals[i] = NULL, by_key.n--;
+        if (vals[i] == e) vals[i] = NULL, by_key.n--, tex_track_sub(e);
     for (int i = 0; i < nheads; i++) {
         Tex **p = &heads[i].h;
         while (*p && *p != e) p = &(*p)->next_at;
@@ -224,6 +239,11 @@ static void upload_again(Tex *e) { printf("upload again %d\n", e->id); }
 static void make_fresh(Tex *e) { printf("fresh %d\n", e->id); }
 static uint64_t vk_exec_recording_fence(void) { return recording; }
 static void own_add(Tex *e) { printf("owned %d\n", e->id); }
+static int32_t owned_dirty_n;
+static void tex_set_gpu_dirty(Tex *e, uint8_t v) {
+    uint8_t prev = __atomic_exchange_n(&e->gpu_dirty, v, __ATOMIC_ACQ_REL);
+    if (prev != v) __atomic_fetch_add(&owned_dirty_n, v ? 1 : -1, __ATOMIC_RELEASE);
+}
 static Tex *slot[4];
 static const VkTexImage *vk_texture_by_id_locked(int id, view_t *v, int *hv) { (void)v, (void)hv; return id < 4 && slot[id] ? &slot[id]->pub : NULL; }
 
@@ -241,7 +261,7 @@ static Tex *mk(int id, uint32_t fmt, uint64_t addr, uint64_t size) {
     e->pub.mirrored = 1;
     return e;
 }
-static void put(Tex *e) { nvn_hm_put(&by_key, &e->key, e); e->next_at = nvn_hm_get(&by_addr, &e->key.addr); nvn_hm_put(&by_addr, &e->key.addr, e); }
+static void put(Tex *e) { tex_track_add(e); nvn_hm_put(&by_key, &e->key, e); e->next_at = nvn_hm_get(&by_addr, &e->key.addr); nvn_hm_put(&by_addr, &e->key.addr, e); }
 static void gpu(Tex *e) { e->pub.gpu_owned = 1, e->gpu_dirty = 1; }
 
 int main(int argc, char **argv) {
@@ -402,6 +422,21 @@ int main(int argc, char **argv) {
         vk_texture_range_gone(GUEST, 0x10000, (VmaAllocation)7);
         printf("left %u\n", by_key.n);
     }
+    if (!strcmp(s, "gone-skip")) {   // lockless bucket skip & batched vk_texture_allocs_gone
+        Tex *a = mk(1, 1, 0x200000, 4096), *b = mk(2, 1, 0x300000, 4096);
+        b->bound_to = (VmaAllocation)9;
+        put(a), put(b);
+        lock_calls = 0;
+        vk_texture_range_gone(0x500000, 0x10000, NULL);   // empty bucket: skips lock
+        printf("skip_empty %d\n", lock_calls);
+        lock_calls = 0;
+        VmaAllocation list[2] = {(VmaAllocation)9, (VmaAllocation)10};
+        vk_texture_allocs_gone(list, 2);   // removes b in 1 lock
+        printf("batch_locks %d bound %d left %u\n", lock_calls, tex_bound_count, by_key.n);
+        lock_calls = 0;
+        vk_texture_allocs_gone(list, 2);   // bound_count == 0: skips lock
+        printf("skip_bound %d\n", lock_calls);
+    }
     if (!strcmp(s, "host")) {   // the host rewrote the storage of a GPU-written mirrored texture
         Tex *a = mk(1, 1, GUEST, 16384), *b = mk(2, 6, GUEST, 16384), *c = mk(3, 6, GUEST, 16384);
         gpu(a), gpu(b), gpu(c);
@@ -427,7 +462,8 @@ def exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "alias.inc": srccut.between(SOURCE, "static int img_block(", "// vk_dump: upload bookkeeping")
         + srccut.between(SOURCE, "// e was written by the GPU", "void vk_texture_gpu_written(")
         + srccut.function(SOURCE, "void vk_texture_compute_written(")
-        + srccut.function(SOURCE, "void vk_texture_range_gone("),
+        + srccut.function(SOURCE, "void vk_texture_range_gone(")
+        + srccut.function(SOURCE, "void vk_texture_allocs_gone("),
     }
     flags = ("-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function", "-Wno-unused-variable")
     return srccut.build(tmp_path_factory.mktemp("vk_tex_alias"), HARNESS, cuts, flags=flags)
@@ -629,6 +665,15 @@ def test_a_pool_going_away_destroys_through_destroy_idle(exe: Path) -> None:
     lines = out(exe, "gone")
     assert sorted(lines[:-1]) == ["destroy_idle 1", "destroy_idle 3", "destroy_idle 4"]
     assert lines[-1] == "left 1"
+
+
+def test_range_gone_bucket_skip_and_batched_allocs_gone(exe: Path) -> None:
+    assert out(exe, "gone-skip") == [
+        "skip_empty 0",
+        "destroy_idle 2",
+        "batch_locks 1 bound 0 left 1",
+        "skip_bound 0",
+    ]
 
 
 def test_host_rewrite_takes_back_gpu_written_mirrors(exe: Path) -> None:

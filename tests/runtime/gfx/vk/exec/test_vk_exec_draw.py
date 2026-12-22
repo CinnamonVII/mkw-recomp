@@ -268,3 +268,54 @@ def test_feedback_early_out_and_memo(fb_exe: Path) -> None:
 
 def test_the_walk_drops_its_census_when_the_frame_turned_over(exe: Path) -> None:
     assert out(exe, "walk", "turned") == ["walk runs 2, census 0", "committed census 0"]  # #600
+
+
+PM_HARNESS = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct {
+    const void *vs, *fs, *mesh;
+    int32_t color_fmt[8], depth_fmt;
+    uint8_t prim, feedback;
+} VkPipeState;
+typedef struct { uint64_t pipeline; } VkPipeInfo;
+
+#include "pm.inc"
+
+int main(void) {
+    DrawPM store = {.on = 1};
+    dtl_pm = &store;
+    VkPipeState a = {.vs = (const void *)0x1000, .fs = (const void *)0x2000, .color_fmt = {37}, .prim = 4};
+    VkPipeState b = {.vs = (const void *)0x3000, .fs = (const void *)0x4000, .color_fmt = {37}, .prim = 4};
+    VkPipeInfo ia = {.pipeline = 1}, ib = {.pipeline = 2};
+
+    uint32_t sa = pm_slot(&a), sb = pm_slot(&b);
+    assert(sa < PM_N && sb < PM_N && sa != sb);
+
+    // Populate both slots and verify alternating lookups both hit without evicting each other.
+    PM.e[sa] = (PmEnt){.valid = 1, .s = a, .info = &ia};
+    PM.e[sb] = (PmEnt){.valid = 1, .s = b, .info = &ib};
+    for (int i = 0; i < 4; i++) {
+        PmEnt *pa = &PM.e[pm_slot(&a)];
+        assert(pa->valid && pa->s.vs == a.vs && pa->s.fs == a.fs && !memcmp(&pa->s, &a, sizeof a));
+        assert(pa->info->pipeline == 1);
+        PmEnt *pb = &PM.e[pm_slot(&b)];
+        assert(pb->valid && pb->s.vs == b.vs && pb->s.fs == b.fs && !memcmp(&pb->s, &b, sizeof b));
+        assert(pb->info->pipeline == 2);
+    }
+    puts("ok");
+    return 0;
+}
+"""
+
+
+def test_pipeline_memo_caches_alternating_states(tmp_path: Path) -> None:
+    cut = srccut.between(SOURCE, "#define PM_N", "static int pipe_memo_on(")
+    exe = srccut.build(
+        tmp_path, PM_HARNESS, {"pm.inc": cut}, name="pm", flags=("-std=gnu11", "-Wall", "-Werror")
+    )
+    r = srccut.run(exe)
+    assert r.returncode == 0 and r.stdout == "ok\n", r.stdout + r.stderr

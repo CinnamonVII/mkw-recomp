@@ -1033,7 +1033,7 @@ VkSparseOrder vk_sparse_order(uint64_t fence, int binds) {
     if (!binds) return (VkSparseOrder){order_tl, order_tl, bind_val, ++order_val};
     plat_mutex_lock(&sp_lock);
     if (fence) {
-        for (int i = 0; i < ndying; i++) vk_completion_add(fence, slot_reap, dying[i]);
+        for (int i = 0; i < ndying; i++) vk_completion_add_post(fence, slot_reap, dying[i]);
         ndying = 0;
     }
     if (ndirty || ntail_pending) {
@@ -1132,8 +1132,11 @@ VkSparseOrder vk_sparse_order(uint64_t fence, int binds) {
 // the newest value) never goes to the queue ahead of the submission that signals it. Without it the queue waited for
 // itself and the game froze after the cup's video (mem1, 24/11/2026: every thread waiting, no CPU).
 static _Thread_local int sp_dumping;
+int vk_sparse_has_pending(void) {
+    return __atomic_load_n(&ndirty, __ATOMIC_RELAXED) || __atomic_load_n(&ntail_pending, __ATOMIC_RELAXED);
+}
 void vk_sparse_binds_now(void) {
-    if (sp_dumping || !(__atomic_load_n(&ndirty, __ATOMIC_RELAXED) || __atomic_load_n(&ntail_pending, __ATOMIC_RELAXED)))
+    if (sp_dumping || !vk_sparse_has_pending())
         return;
     vk_queue_lock();
     vk_sparse_order(0, 2);

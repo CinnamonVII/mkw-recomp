@@ -17,7 +17,6 @@
 // scene balanced -0.34 ms (means), -0.58 (medians) over 40 s. MKW_LAZY_BASE_CHECK=1 (diagnosis) also copies
 // every lazy base as before, keeps it with base_follow and merge_in, and counts the bytes where the two differ at the
 // write-back: the trap must give the same base (sombra-replay 4).
-#define LAZY_MIN (256u << 10)   // smaller ranges: two protection calls cost about what the copy did
 #define LAZY_MAX 64             // registered at once; more go eager (a frame takes ~12, wbc3)
 
 struct LazyBase {
@@ -30,7 +29,15 @@ static PlatMutex lazy_lock = PLAT_MUTEX_INIT;   // leaf: taken under frz_lock (t
 static LazyBase *reg[LAZY_MAX];                 // lazy_lock
 static int nreg;
 static int lazy_mode = -1, check_on;
-static volatile int64_t s_lazy_n, s_lazy_bytes, s_lazy_eager, s_lazy_filled, s_lazy_cmp, s_check_diff, s_check_bytes;
+static volatile int64_t s_lazy_n, s_lazy_bytes, s_lazy_eager, s_lazy_filled, s_check_diff, s_check_bytes;
+#define LAZY_CMP_STRIPES 16
+static struct { _Alignas(64) volatile int64_t n; } s_lazy_cmp[LAZY_CMP_STRIPES];
+
+static inline void lazy_cmp_add(int64_t k) {
+    static _Thread_local unsigned stripe = ~0u;
+    if (stripe == ~0u) stripe = (unsigned)plat_thread_id() * 2654435761u >> 28;
+    plat_add64(&s_lazy_cmp[stripe & (LAZY_CMP_STRIPES - 1)].n, k);
+}
 
 static int inbuf(const LazyBase *b, uint64_t p) {
     uint64_t k = (p - b->plo) / 4096;
@@ -139,7 +146,7 @@ int lazy_page_base(LazyBase *b, uint64_t x, const uint8_t *s, uint64_t n, uint8_
     if (!inbuf(b, p)) {
         r = memcmp(s, (const void *)(uintptr_t)x, n) ? 2 : 0;
         if (r == 2) memcpy(tmp, (const void *)(uintptr_t)x, n);
-        plat_inc64(&s_lazy_cmp);
+        lazy_cmp_add(1);
     }
     plat_mutex_unlock_shared(&lazy_lock);
     if (b->check) {   // the base as it would have been, against the one used
@@ -151,6 +158,46 @@ int lazy_page_base(LazyBase *b, uint64_t x, const uint8_t *s, uint64_t n, uint8_
         }
     }
     return r;
+}
+
+// Skip up to 128 consecutive clean trapped whole pages under one shared lazy_lock acquisition.
+// Uses 64-page-word and partial-word zero-bit run fast paths so large untouched ranges take one AVX2 memcmp.
+uint64_t lazy_skip_clean(LazyBase *b, uint64_t addr, const uint8_t *s, uint64_t size) {
+    if (b->check || (addr & 4095) || addr < b->plo || size < 4096 || addr + 4096 > b->phi) return 0;
+    uint64_t max_bytes = b->phi - addr;
+    if (max_bytes > size) max_bytes = size;
+    if (max_bytes > (128ull << 12)) max_bytes = 128ull << 12;
+    max_bytes &= ~4095ull;
+    uint64_t off = 0;
+    plat_mutex_lock_shared(&lazy_lock);
+    while (off < max_bytes) {
+        uint64_t p = addr + off;
+        uint64_t k = (p - b->plo) >> 12;
+        uint64_t word = b->inbuf[k >> 6];
+        unsigned bit = (unsigned)(k & 63);
+        uint64_t shifted = word >> bit;
+        uint64_t run = shifted ? (uint64_t)__builtin_ctzll(shifted) : (uint64_t)(64 - bit);
+        uint64_t rem = (max_bytes - off) >> 12;
+        if (run > rem) run = rem;
+        if (!run) break;
+        if (run >= 4) {
+            if (!memcmp(s + off, (const void *)(uintptr_t)p, run << 12)) {
+                off += run << 12;
+                continue;
+            }
+            for (uint64_t j = 0; j < run; j++) {
+                if (memcmp(s + off, (const void *)(uintptr_t)(addr + off), 4096)) goto done;
+                off += 4096;
+            }
+            goto done;
+        }
+        if (memcmp(s + off, (const void *)(uintptr_t)p, 4096)) break;
+        off += 4096;
+    }
+done:
+    plat_mutex_unlock_shared(&lazy_lock);
+    if (off) lazy_cmp_add((int64_t)(off >> 12));
+    return off;
 }
 
 // Out of the registry, its pages still trapped back to read-write, and freed.
@@ -166,11 +213,13 @@ void lazy_free(LazyBase *b) {
 
 void lazy_log(void) {
     if (lazy_mode <= 0) return;
+    int64_t cmp = 0;
+    for (int i = 0; i < LAZY_CMP_STRIPES; i++) cmp += plat_xchg64(&s_lazy_cmp[i].n, 0);
     rt_log("mem: lazy bases since the last line: %lld (%.1f MiB, %.1f copied from the shadow), %lld pages copied "
            "before a write, %lld pages compared with guest memory at the write-back, %lld pages trapped now; check: "
            "%lld pages with %lld bytes different", (long long)plat_xchg64(&s_lazy_n, 0),
            plat_xchg64(&s_lazy_bytes, 0) / 1048576.0, plat_xchg64(&s_lazy_eager, 0) / 1048576.0,
-           (long long)plat_xchg64(&s_lazy_filled, 0), (long long)plat_xchg64(&s_lazy_cmp, 0),
+           (long long)plat_xchg64(&s_lazy_filled, 0), (long long)cmp,
            (long long)mem_base_pages(), (long long)plat_xchg64(&s_check_diff, 0),
            (long long)plat_xchg64(&s_check_bytes, 0));
 }

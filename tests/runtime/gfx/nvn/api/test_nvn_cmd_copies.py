@@ -599,11 +599,26 @@ static void hmap64_test(void) {
     printf("hmap64 ok %d mid %u end %u\n", ok, n_mid, m.n);
 }
 
+static void touch_batch(void) {
+    uint8_t *a = copy_at(0, 0x10000, 0x10100), *b = copy_at(0, 0x20000, 0x20100);
+    uint64_t hs[2] = {(uintptr_t)a, (uintptr_t)b}, bs[2] = {0};
+    uint64_t now = cmd_submit_next();
+    copy_lock.shared_n = 0;
+    cmd_copy_touch_batch(hs, 2, now, "tb", bs);
+    uint64_t shared1 = copy_lock.shared_n;
+    cmd_copy_touch_batch(hs, 2, now, "tb", NULL);   // same now: skips store, still valid
+    printf("shared %llu sizes %llu %llu used %llu %llu\n", (unsigned long long)shared1,
+           (unsigned long long)bs[0], (unsigned long long)bs[1],
+           (unsigned long long)((copy_prefix *)(void *)a - 1)->used_at,
+           (unsigned long long)((copy_prefix *)(void *)b - 1)->used_at);
+}
+
 int main(int argc, char **argv) {
     if (argc > 2) knob_cache = atoi(argv[2]);
     if (argc > 3) knob_handover = atoi(argv[3]);
     const char *w = argv[1];
     if (!strcmp(w, "cache")) cache();
+    else if (!strcmp(w, "touch_batch")) touch_batch();
     else if (!strcmp(w, "bounds")) bounds();
     else if (!strcmp(w, "bytes")) bytes();
     else if (!strcmp(w, "pick")) pick();
@@ -1023,3 +1038,7 @@ def test_concurrent_copy_lock_stress(stress_exe: Path) -> None:
     for overrides in (None, {"MKW_COPY_CHECK": "1"}):
         out = run_env(stress_exe, overrides)
         assert out == ["done ncopies 0 bytes 0 zombies 0"]
+
+
+def test_cmd_copy_touch_batch_uses_single_shared_lock(exe: Path) -> None:
+    assert run_env(exe, None, "touch_batch") == ["shared 1 sizes 48 48 used 1 1"]

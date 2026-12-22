@@ -555,6 +555,17 @@ const void *depth_clip_next(const VkPipelineViewportDepthClipControlCreateInfoEX
 
 // ---- pipeline cache table
 
+#define PIPE_HIT_STRIPES 16
+static struct { _Alignas(64) uint64_t n; } pipe_hits[PIPE_HIT_STRIPES];
+static _Thread_local uint32_t pipe_stripe_id;
+static uint32_t pipe_stripe_next;
+
+void pipe_hit_inc(void) {
+    uint32_t id = pipe_stripe_id;
+    if (!id) id = pipe_stripe_id = (__atomic_fetch_add(&pipe_stripe_next, 1, __ATOMIC_RELAXED) % PIPE_HIT_STRIPES) + 1;
+    __atomic_fetch_add(&pipe_hits[id - 1].n, 1, __ATOMIC_RELAXED);
+}
+
 Pipe *pipe_find(const void *key, size_t size, uint64_t h) {
     for (Pipe *p = pipes[h % PIPE_BUCKETS]; p; p = p->next)
         if (p->hash == h && p->key_size == size && !memcmp(p->key, key, size)) return p;
@@ -1218,6 +1229,8 @@ void vk_pipeline_stats(VkPipeStats *s) {
     plat_mutex_lock_shared(&P.lock);
     *s = P.stats;
     plat_mutex_unlock_shared(&P.lock);
+    for (int i = 0; i < PIPE_HIT_STRIPES; i++)
+        s->hits += __atomic_load_n(&pipe_hits[i].n, __ATOMIC_RELAXED);
 }
 
 
@@ -1278,6 +1291,7 @@ void vk_pipeline_shutdown(void) {
     }
     cache_destroy();
     memset(&P.stats, 0, sizeof P.stats);
+    for (int i = 0; i < PIPE_HIT_STRIPES; i++) __atomic_store_n(&pipe_hits[i].n, 0, __ATOMIC_RELAXED);
     plat_xchg32(&P.ready, 0);
     plat_mutex_unlock(&P.lock);
 }

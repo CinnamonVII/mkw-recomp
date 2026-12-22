@@ -548,9 +548,20 @@ static int shader_memo_on(void) {
     return SM.on;
 }
 
-typedef struct { int on, valid; VkPipeState s; const VkPipeInfo *info; } DrawPM;
+#define PM_N 32
+typedef struct { int valid; VkPipeState s; const VkPipeInfo *info; } PmEnt;
+typedef struct { int on; PmEnt e[PM_N]; } DrawPM;
 static _Thread_local DrawPM *dtl_pm;
 #define PM (*dtl_pm)
+
+static inline uint32_t pm_slot(const VkPipeState *s) {
+    uint64_t h = (uint64_t)(uintptr_t)s->vs * 0x9E3779B97F4A7C15ull ^
+                 (uint64_t)(uintptr_t)s->fs * 0xBF58476D1CE4E5B9ull ^
+                 (uint64_t)(uintptr_t)s->mesh * 0x94D049BB133111EBull ^
+                 ((uint64_t)s->prim | (uint64_t)s->feedback << 8 | (uint64_t)(uint32_t)s->depth_fmt << 16 |
+                  (uint64_t)(uint32_t)s->color_fmt[0] << 32);
+    return (uint32_t)((h ^ (h >> 32)) & (PM_N - 1));
+}
 
 static int pipe_memo_on(void) {
     if (PM.on < 0) PM.on = cfg_bool("MKW_PIPE_MEMO");
@@ -666,6 +677,7 @@ void vk_exec_shadow_walk(VkExecShadow *c, const VkExec *w, int what) {
 // The census of a draw on the replay thread (a chunk thread only reads the decision). 1: the draw is skipped.
 static int shadow_note(VkExec *ex) {
     shadow_init();
+    if (shadow_mode == 1 && vk_exec_in_chunk()) return 0;
     int is_shadow = shadow_is(ex);
     if (!vk_exec_in_chunk()) {
         shadow_frame();
@@ -786,8 +798,9 @@ int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int mesh) 
     VkPipeline p;
     const char *why = NULL;
     uint64_t w0 = 0;
-    if (pipe_memo_on() && PM.valid && !memcmp(&PM.s, &s, sizeof s)) {
-        info = PM.info, pending = 0;
+    PmEnt *pe = pipe_memo_on() ? &PM.e[pm_slot(&s)] : NULL;
+    if (pe && pe->valid && pe->s.vs == s.vs && pe->s.fs == s.fs && pe->s.mesh == s.mesh && !memcmp(&pe->s, &s, sizeof s)) {
+        info = pe->info, pending = 0;
         p = __atomic_load_n(&info->pipeline, __ATOMIC_ACQUIRE);
     } else {
         w0 = t0 ? t0 : wait_ms ? kern_now_ns() : 0;   // the clock is read only for draws that may wait
@@ -807,8 +820,7 @@ int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int mesh) 
             if (!w0) w0 = kern_now_ns();
             p = vk_pipeline_graphics_async(&s, &info, &pending, ONESHOT_WAIT_MS);
         }
-        PM.valid = !pending && p && info;
-        if (PM.valid) PM.s = s, PM.info = info;
+        if (pe && !pending && p && info) pe->valid = 1, pe->s = s, pe->info = info;
     }
     uint64_t waited = w0 ? kern_now_ns() - w0 : 0;
     static int wait_logs;

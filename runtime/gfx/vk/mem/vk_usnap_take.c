@@ -50,7 +50,7 @@ static int cmp_on = -1;
 static int mode(void) {
     static int m = -1;
     if (m < 0) {
-        m = rt_knob("USNAP_AT_SUBMIT", "0");
+        m = rt_knob("USNAP_AT_SUBMIT", vk_mem_zc_active() ? "1" : "0");
         cmp_on = !m && cfg_get("MKW_USNAP_CMP") && atoi(cfg_get("MKW_USNAP_CMP")) > 0;
         if (cmp_on) m = 1, rt_log("vk_usnap: uniform ranges the game rewrites between its submit and the recording "
                                   "counted per frame (MKW_USNAP_CMP)");

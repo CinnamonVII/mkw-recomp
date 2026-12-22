@@ -464,9 +464,8 @@ static void tex_info_lookup(VkExec *ex, const GfxShaderRes *r, uint64_t h, int s
 }
 
 // locked: whether this thread holds the texture lock (0 none, 1 shared, 2 exclusive); released by the caller.
-static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage, int separate, VkDescriptorImageInfo *out,
-                     int *locked) {
-    int td_on = td_mode();
+static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage, int separate, uint32_t gen,
+                     uint32_t ep, uint32_t sg, int td_on, VkDescriptorImageInfo *out, int *locked) {
     VkImage image;
     if (!h || storage || !td_on || vk_tmp_hl_redo()) {   // (the last pass again without the HUD: vk_temporal.c)
         td_stat[3]++;
@@ -477,7 +476,6 @@ static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage,
         return;
     }
     uint64_t th = pd_on ? plat_cycles() : 0;
-    uint32_t gen = vk_texture_slots_gen(), ep = vk_texture_epoch(), sg = vk_sampler_gen();   // before any lookup
     typeof(TD[0]) *m = &TD[(h * 0x9E3779B97F4A7C15ull ^ (uint64_t)r->type << 7 ^ (uint64_t)separate) >> 51];
     if (m->valid && m->h == h && m->type == r->type && m->separate == separate && m->sgen == sg &&
         slot_still(&m->gen, m->tok, h, gen) && !vk_tmp_memo_skip(m->image)) {
@@ -811,7 +809,14 @@ _Thread_local uint64_t br_tsc[BR_N];
 static _Thread_local int br_on;
 #define BR_MARK(i) do { if (br_on) { uint64_t t_ = plat_cycles(); br_tsc[i] += t_ - br_t; br_t = t_; } } while (0)
 
-typedef struct { VkWriteDescriptorSet w[MAX_BINDINGS]; VkDescSlot d[MAX_DESC]; VkBufferView bv[MAX_DESC]; } DrawBRA;
+typedef struct {
+    VkWriteDescriptorSet w[MAX_BINDINGS];
+    VkDescSlot d[MAX_DESC];
+    VkBufferView bv[MAX_DESC];
+    VkBuffer ubuf[MAX_DESC];
+    VkDeviceSize urange[MAX_DESC];
+    uint32_t dyn[MAX_DESC];
+} DrawBRA;
 static _Thread_local DrawBRA *dtl_bra;
 #define BRA (*dtl_bra)
 
@@ -839,9 +844,9 @@ static _Thread_local DcBound DCB;
 static VkDescriptorSet dc_bind(VkExec *ex, const VkPipeInfo *info, uint32_t s, VkDescSlot *ds, uint32_t n,
                                VkWriteDescriptorSet *w, uint32_t i0, uint32_t i1) {
     if (ru_cap) ru_note_set(info, s, ds, n, (uint32_t)(ds - BRA.d), i0, i1);
-    VkBuffer ubuf[MAX_DESC];
-    VkDeviceSize urange[MAX_DESC];
-    uint32_t dyn[MAX_DESC], ndyn = 0;
+    VkBuffer *ubuf = BRA.ubuf;
+    VkDeviceSize *urange = BRA.urange;
+    uint32_t *dyn = BRA.dyn, ndyn = 0;
     for (uint32_t i = i0, at = 0; i < i1; i++) {
         uint32_t cnt = info->bindings[i].count ? info->bindings[i].count : 1;
         if (info->bindings[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
@@ -1000,12 +1005,15 @@ static int fill_binding(VkExec *ex, const VkPipeBinding *b, VkDescSlot *o, uint3
             kind = 1;
             if (xkey) memset(xkeep + nd, 1, cnt);
             int locked = 0;   // tex_info takes the texture lock for the lookups that need it
+            int td_on = img ? 0 : td_mode();
+            uint32_t gen = 0, ep = 0, sg = 0;
+            if (td_on) gen = vk_texture_slots_gen(), ep = vk_texture_epoch(), sg = vk_sampler_gen();   // before any lookup
             for (uint32_t k = 0; k < cnt; k++) {
                 int slot = r->slot + (int)k;
                 uint64_t h = 0;
                 if (img) h = slot >= 0 && slot < 32 ? ex->img[st][slot] : 0;
                 else h = slot >= 0 && slot < 128 ? ex->tex[st][slot] : 0;
-                tex_info(ex, r, h, img, r->separate, &o[k].image, &locked);
+                tex_info(ex, r, h, img, r->separate, gen, ep, sg, td_on, &o[k].image, &locked);
                 if (ru_cap && !img && slot >= 0 && slot < 128) ru_note_slot(0, st, slot);   // others read 0
                 o[k].w[2] = (uint32_t)o[k].image.imageLayout;   // zero the tail padding
             }
@@ -1079,6 +1087,20 @@ void bind_resources(VkExec *ex, const VkPipeInfo *info) {
         if (n_sets == 2 && i == lo[1]) d0[1] = nd;
         VkDescSlot *o = &d[nd];
         int kind = fill_binding(ex, b, o, nd, xkey, xkeep, xuse, need_w, bv);   // 0 buffer, 1 image, 2 texel buffer view
+        // A null handle where the descriptor type needs one makes the driver read through NULL (RADV 26.2 inside
+        // vkCmdPushDescriptorSetWithTemplateKHR, run39/run40): stop with the binding inline without a second pass.
+        for (uint32_t k = 0; k < cnt; k++) {
+            const VkDescSlot *ok_ = &o[k];
+            int bad = kind == 0 ? !ok_->buffer.buffer
+                    : kind == 1 ? (!ok_->image.imageView ||
+                                   (b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && !ok_->image.sampler))
+                    : !ok_->view;
+            if (bad)
+                rt_fatal("vk: null descriptor: binding %u[%u] set %u kind %d type %d stage %d slot %d (%#llx %#llx %#llx)",
+                         (unsigned)b->binding, (unsigned)k, (unsigned)b->set, (int)b->kind, (int)b->type, (int)b->stage,
+                         b->res ? b->res->slot : -1, (unsigned long long)ok_->w[0], (unsigned long long)ok_->w[1],
+                         (unsigned long long)ok_->w[2]);
+        }
         if (need_w) {
             w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                           .dstBinding = b->binding, .descriptorCount = cnt, .descriptorType = b->type};
@@ -1097,30 +1119,6 @@ void bind_resources(VkExec *ex, const VkPipeInfo *info) {
                 b->type != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
                 seg_bad(SEGB_DESC);
         }
-    }
-    // A null handle where the descriptor type needs one makes the driver read through NULL (RADV 26.2 inside
-    // vkCmdPushDescriptorSetWithTemplateKHR, run39/run40): stop with the binding instead.
-    for (uint32_t i = 0, at = 0; i < info->n_bindings; i++) {
-        const VkPipeBinding *b = &info->bindings[i];
-        uint32_t cnt = b->count ? b->count : 1;
-        for (uint32_t k = 0; k < cnt; k++) {
-            const VkDescSlot *o = &d[at + k];
-            int bad;
-            switch (b->type) {
-            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
-            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: bad = !o->buffer.buffer; break;
-            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: bad = !o->image.imageView || !o->image.sampler; break;
-            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: bad = !o->image.imageView; break;
-            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: bad = !o->view; break;
-            default: bad = 0;
-            }
-            if (bad)
-                rt_fatal("vk: null descriptor: binding %u[%u] set %u kind %d type %d stage %d slot %d (%#llx %#llx %#llx)",
-                         (unsigned)b->binding, (unsigned)k, (unsigned)b->set, (int)b->kind, (int)b->type, (int)b->stage,
-                         b->res ? b->res->slot : -1, (unsigned long long)o->w[0], (unsigned long long)o->w[1],
-                         (unsigned long long)o->w[2]);
-        }
-        at += cnt;
     }
     if (info->bl) vk_exec_bl_rows(ex, info, d);
     // Under the validation layer, a new graphics layout binds set 1 before set 0 is pushed or bound. The layer (SDK

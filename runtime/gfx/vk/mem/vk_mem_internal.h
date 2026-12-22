@@ -159,6 +159,10 @@ void shadow_reset(void);
 
 // vk_mem_merge.c: the shadow merged by bytes (MKW_SHADOW_MERGE), with a base copy of each written range up to MERGE_MAX
 #define MERGE_MAX (4ull << 20)
+#define LAZY_MIN (256u << 10)   // smaller ranges: two protection calls cost about what the copy did
+uint8_t *merge_base_alloc(uint64_t size);
+void merge_base_free(uint8_t *p, uint64_t size);
+void merge_base_slab_clear(void);
 uint8_t *merge_base(const PoolRec *r, uint64_t lo, uint64_t hi);
 extern uint64_t merge_over;   // shadow_lock: bytes merge_in gave to the CPU over the GPU's (MKW_SHADOW_CPU_WINS)
 uint64_t merge_in(PoolRec *r, uint64_t a, uint64_t b, uint8_t *const *bases, const uint64_t *blo, int n,
@@ -171,6 +175,7 @@ void lazy_materialize(LazyBase *b, uint64_t a, uint64_t e);        // [a, e) int
 uint8_t *lazy_check(LazyBase *b);                                  // MKW_LAZY_BASE_CHECK's copy, or NULL
 uint8_t *lazy_buf(LazyBase *b);                                    // the base, [lo, hi) of the range
 int lazy_page_base(LazyBase *b, uint64_t x, const uint8_t *s, uint64_t n, uint8_t *tmp);
+uint64_t lazy_skip_clean(LazyBase *b, uint64_t addr, const uint8_t *s, uint64_t size);
 void lazy_free(LazyBase *b);
 void lazy_log(void);
 void merge_census_log(void);   // MKW_WB_CENSUS
@@ -189,6 +194,24 @@ typedef struct {
 } SRange;
 extern SRange *spend;                    // shadow_lock: GPU writes recorded and not copied back yet
 extern int nspend;
+extern uint64_t spend_gen;               // shadow_lock: incremented whenever spend[] grows, shrinks, or resets
+int spend_may_overlap(uint64_t lo, uint64_t hi);   // shadow_lock: 0 guarantees no spend[] entry overlaps [lo, hi)
+
+// 256-bit bloom filter over 2 MiB guest regions (REG_SHIFT): zero false negatives, O(1) fast-reject.
+static inline void spend_bloom_add(uint64_t bloom[4], uint64_t lo, uint64_t hi) {
+    if (lo >= hi) return;
+    uint64_t r0 = lo >> REG_SHIFT, r1 = (hi - 1) >> REG_SHIFT;
+    if (r1 - r0 >= 256) { bloom[0] = bloom[1] = bloom[2] = bloom[3] = UINT64_MAX; return; }
+    for (uint64_t r = r0; r <= r1; r++) bloom[(r >> 6) & 3] |= 1ull << (r & 63);
+}
+static inline int spend_bloom_any(const uint64_t bloom[4], uint64_t lo, uint64_t hi) {
+    if (lo >= hi) return 0;
+    uint64_t r0 = lo >> REG_SHIFT, r1 = (hi - 1) >> REG_SHIFT;
+    if (r1 - r0 >= 256) return (bloom[0] | bloom[1] | bloom[2] | bloom[3]) != 0;
+    for (uint64_t r = r0; r <= r1; r++)
+        if ((bloom[(r >> 6) & 3] >> (r & 63)) & 1) return 1;
+    return 0;
+}
 extern PlatMutex touch_lock;             // innermost: after shadow_lock (vk_mem_shadow.c)
 extern PlatCond touch_cv;
 extern uint64_t s_part, s_wb_bytes;      // shadow_lock (s_part also under touch_lock when it changes)
@@ -267,6 +290,7 @@ void vk_pool_census_log(void);   // vk_memory.c: the live pool records by state 
 // vk_mem_upload.c: upload batches and deferred destruction
 void vk_mem_grow(void **arr, int *cap, size_t elem);
 int dead_pending(void);
+int vk_upload_flush_if_open(void);
 uint64_t upload_batches(void);
 // vk_mem_uptime.c: MKW_UPLOAD_TIME, the GPU time of each upload batch
 int vk_uptime_begin(VkCommandBuffer cb);

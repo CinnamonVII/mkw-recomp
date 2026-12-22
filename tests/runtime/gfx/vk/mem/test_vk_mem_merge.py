@@ -71,6 +71,13 @@ static int lazy_page_base(LazyBase *b, uint64_t x, const uint8_t *s, uint64_t n,
     if (c == 2) for (uint64_t k = 0; k < n; k++) tmp[k] = alt(x + k);
     return c;
 }
+static uint64_t lazy_skip_clean(LazyBase *b, uint64_t addr, const uint8_t *s, uint64_t size) {
+    (void)b, (void)s;
+    if ((addr & 4095) || size < 4096) return 0;
+    uint64_t off = 0, lim = size > (32ull << 12) ? (32ull << 12) : (size & ~4095ull);
+    while (off < lim && page_class(addr + off) == 0) off += 4096;
+    return off;
+}
 
 #include "merge.inc"
 

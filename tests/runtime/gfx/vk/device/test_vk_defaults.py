@@ -46,6 +46,10 @@ int main(int argc, char **argv) {
         return printf("%u\n", vk_default_tex_drop(atoi(argv[2]), strtoull(argv[3], 0, 10))) < 0;
     if (argc == 3 && !strcmp(argv[1], "block"))
         return printf("%llu\n", (unsigned long long)vk_default_rt_block_mib(atoi(argv[2]))) < 0;
+    if (argc == 4 && !strcmp(argv[1], "blockfor"))
+        return printf("%llu\n", (unsigned long long)vk_default_rt_block_mib_for(atoi(argv[2]), strtoull(argv[3], 0, 10))) < 0;
+    if (argc == 4 && !strcmp(argv[1], "ondemand"))
+        return printf("%llu\n", (unsigned long long)vk_default_tex_pool_ondemand_mib(atoi(argv[2]), strtoull(argv[3], 0, 10))) < 0;
     if (argc == 5 && !strcmp(argv[1], "poolfit"))
         return printf("%u\n", vk_tex_pool_fit_blocks((uint32_t)atoi(argv[2]), strtoull(argv[3], 0, 10),
                                                      strtoull(argv[4], 0, 10))) < 0;
@@ -160,6 +164,27 @@ def test_a_discrete_gpu_s_reserve_blocks_hold_the_race_s_shadow_map(defaults: Pa
     # an integrated GPU keeps 32: its reserve is a sixteenth of the heap, and rounded up to 64 the 660M's 1536 cap would
     # take 128 MiB, which pushed textures into heap0 and left a staging buffer no room (r1536, 29/11/2026)
     assert rt_block(defaults, 0) == 32
+
+
+def test_igpu_ondemand_tex_pool_and_large_rt_blocks(defaults: Path) -> None:
+    def q(cmd: str, d: int, mib: int) -> int:
+        out = subprocess.run([str(defaults), cmd, str(d), str(mib)], capture_output=True, text=True, check=True)
+        return int(out.stdout)
+
+    # On-demand 128 MiB tex_pool on iGPUs with >= 3 GiB device-local heap only
+    assert q("ondemand", 0, 1365) == 0
+    assert q("ondemand", 0, 2048) == 0
+    assert q("ondemand", 0, 3072) == 128
+    assert q("ondemand", 0, 6144) == 128
+    assert q("ondemand", 1, 6144) == 0
+
+    # RT reserve blocks: 64 MiB on discrete GPUs and large (>= 3 GiB) iGPUs, 32 MiB on smaller iGPUs
+    assert q("blockfor", 0, 1536) == 32
+    assert q("blockfor", 0, 2730) == 32
+    assert q("blockfor", 0, 3072) == 64
+    assert q("blockfor", 0, 4608) == 64
+    assert q("blockfor", 1, 2048) == 64
+    assert q("blockfor", 1, 8192) == 64
 
 
 def test_a_discrete_gpu_s_reserve_at_start_follows_the_resolution(defaults: Path) -> None:

@@ -903,11 +903,16 @@ static VkCommandBuffer chunk_cb(int t, uint64_t fence) {
                                       .queueFamilyIndex = c->gfx_family};
         if (vkCreateCommandPool(c->device, &pi, NULL, &tc->pool) != VK_SUCCESS) rt_fatal("vk: replay chunk command pool");
     }
-    uint64_t gpu = 0;
-    vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu);
+    // Check the completion thread's cached fence first to skip vkGetSemaphoreCounterValue when a slot is already free.
+    uint64_t gpu = vk_sync_fence_done();
     CbSlot *s = NULL;
     for (int i = 0; i < tc->nslot && !s; i++)
         if (tc->slot[i].fence <= gpu) s = &tc->slot[i];
+    if (!s) {
+        vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu);
+        for (int i = 0; i < tc->nslot && !s; i++)
+            if (tc->slot[i].fence <= gpu) s = &tc->slot[i];
+    }
     if (!s) {
         if (tc->nslot == tc->cslot) {
             tc->cslot = tc->cslot ? tc->cslot * 2 : 16;
@@ -1024,6 +1029,12 @@ static void chunk_record(int k, int t, int again) {
     vk_mem_recording(t == 0 ? P.fence : 0);   // the replay thread goes on recording the submission
     c->drops = vk_usnap_thread_drops() - d0;
     uint64_t w = kern_now_ns() - w0, m = __atomic_load_n(&P.max_work_ns, __ATOMIC_RELAXED);
+    if (w >= 50000000ull) {
+        static volatile int32_t n_slow_ch;
+        if (plat_inc32(&n_slow_ch) <= 32)
+            rt_log("perf: slow chunk %d took %.1f ms on worker %d (sub %llu, ops %llu)", k, w / 1e6, t,
+                   (unsigned long long)P.subs, (unsigned long long)(last ? P.plan_ops - c->op0 : P.ch[k + 1].op0 - c->op0));
+    }
     if (!again) c->ns = w;   // (read by the replay thread once P.ready[k] says it is recorded: cost_learn)
     __atomic_fetch_add(&P.work_ns, w, __ATOMIC_RELAXED);
     if (k < CH_STAT && !again) {   // MKW_TRACE=perf: which chunk of the submission is the long one, and when it is ready
@@ -1133,17 +1144,17 @@ static void setup(void) {
     // while the rest were by 5.6: the replay's tail after the game's last submit waited for it alone. A/B w60ab (same
     // card, 120 pairs of 1 s blocks): frame -0.89 ms +-0.29, replay -0.96 +-0.20, fence wait unchanged. On by default.
     P.inpass_one = rt_knob("REPLAY_PAR_INPASS_ONE", "1");
-    P.cost = rt_knob("REPLAY_PAR_COST", "0");   // ("ab": by cost in the B blocks; the profile is learned in both)
     P.precheck = rt_knob("REPLAY_PAR_PRECHECK", "1") != 0;
     // MKW_REPLAY_PAR_PIPE (default 1; "ab"; 0: the walk in full first, as before 16/11/2026): each chunk handed out
     // to the threads, and sent when ready, as soon as the walk is past its end (publish).
     P.pipe = rt_knob("REPLAY_PAR_PIPE", "1");
     P.ew = rt_knob("EARLY_WALK", "1");   // (early_walk)
-    // draws of the serial head (with PIPE and threads); 0: none; "ab[:N]": N in the A blocks, none in the B blocks
+    // MKW_REPLAY_PAR_HEAD (default 64; 0 off; "ab[:N]"): with batched precheck and deduped prescan completing in
+    // < 0.8 ms, 64 draws still starts the GPU immediately while handing ~250 heavy draws to parallel chunk threads.
     e = cfg_get("MKW_REPLAY_PAR_HEAD");
     P.head_ab = e && !strncmp(e, "ab", 2);
     if (P.head_ab) e = e[2] == ':' ? e + 3 : NULL;
-    P.head_draws = e ? atoi(e) : 256;
+    P.head_draws = e ? atoi(e) : 64;
     e = cfg_get("MKW_REPLAY_PAR_THREADS");   // threads besides the replay thread
     uint32_t cpus = plat_cpu_count();
     // 5 from 12 logical CPUs: in a 2-player race the replay waited 6.3 ms a frame for its chunks with the 3 threads
@@ -1152,6 +1163,9 @@ static void setup(void) {
     // sim2-tr and sim2-notr).
     P.threads = e ? atoi(e) : cpus >= 12 ? 5 : cpus >= 8 ? 3 : cpus >= 4 ? 2 : 1;
     if (P.threads < 0) P.threads = 0;   // 0: the chunks in order on the replay thread (a check of the chunking alone)
+    // On by default with 3+ chunk threads to split heavy multi-millisecond tail chunks across idle workers;
+    // MKW_REPLAY_PAR_COST=0 turns it off, "ab" toggles it in B blocks.
+    P.cost = rt_knob("REPLAY_PAR_COST", P.threads >= 3 ? "1" : "0");
     // MKW_REPLAY_PAR_DEPTH=0 (a measurement): as before 07/11/2026, chunks after the first clear depth layer by layer
     // and are cut between the layers of one depth image.
     e = cfg_get("MKW_REPLAY_PAR_DEPTH");
@@ -1224,7 +1238,10 @@ static void send_ready(int wait) {
             // the first recording was ended by its thread (chunk_record); the second is on this thread's pool
             if (vk_usnap_regions() && wrong_hits(c)) chunk_record(k, 0, 1), P.n_again++;
             vk_exec_frame_add(&c->counters);
-            for (int i = 0; i < c->done.n; i++) vk_completion_add(c->done.e[i].fence, c->done.e[i].fn, c->done.e[i].arg);
+            for (int i = 0; i < c->done.n; i++) {
+                if (c->done.e[i].post) vk_completion_add_post(c->done.e[i].fence, c->done.e[i].fn, c->done.e[i].arg);
+                else vk_completion_add(c->done.e[i].fence, c->done.e[i].fn, c->done.e[i].arg);
+            }
             if (c->drops && k < P.nch - 1) P.drops_early += c->drops;
             P.sent = k + 1;
         }
