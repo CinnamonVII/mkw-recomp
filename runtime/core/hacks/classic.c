@@ -379,15 +379,13 @@ static void live_scan(void *arg) {
     for (int h = 0; h < nhit; h++) {
         int kind = sl[hit[h].first].kind;
         if (!live_still_matches(&hit[h], sl)) continue;
-        uint64_t span = (uint64_t)hit[h].stride * (uint64_t)(hit[h].count - 1) + 4;
-        mem_thaw(hit[h].at, span);   // a frozen region takes writes
+        mem_thaw(hit[h].at, (uint64_t)hit[h].stride * (uint64_t)(hit[h].count - 1) + 4);   // a frozen region takes writes
         if (!live_still_matches(&hit[h], sl)) continue;
         for (int k = 0; k < hit[h].count; k++) {
             const ClassicSlot *s = &sl[hit[h].first + k];
             __atomic_store_n((uint32_t *)(uintptr_t)(hit[h].at + (uint64_t)k * (uint64_t)hit[h].stride),
                              want[kind] ? s->classic : s->orig, __ATOMIC_RELAXED);
         }
-        mem_mark(hit[h].at, span);
         applied[kind]++;
     }
     rt_log("classic: grand prix %s, vs %s for future races: %d and %d places in the game's memory (%d stale skipped, "

@@ -263,7 +263,6 @@ void vk_gpu_written_stamp(uint64_t addr, uint64_t size);   // a GPU write landed
 int vk_glyphs_due(void);      // per present: the button icon sheet's icons changed (ui/glyphs/glyphs.c); at most 10 times a second
 void vk_glyphs_redo(void);    // ... then, replays drained: it uploads again, redrawn
 int vk_pool_needs_drain(const pool_t *p);  // its GPU storage is guest memory: queued replays must be done first
-int vk_mem_zc_active(void);                // 1 while zero-copy pools (MKW_UDMABUF) are active on this device
 
 // GPU address -> backing (section 3.1). avail: bytes from offset that stay contiguous in buffer. alloc/alloc_offset:
 // the device-local memory behind physical and (through the page table) virtual pool addresses, NULL for imported pools.
@@ -380,11 +379,8 @@ int vk_mem_gpu_may_write(uint64_t addr, uint64_t size);
 // line per present of what the shadow lost of the CPU's writes.
 void vk_mem_lost_watch(const void *pool, uint64_t addr, uint64_t size, uint32_t vs);
 void vk_mem_lost_log(uint64_t frame);
-typedef struct { uint64_t addr, size; } VkGpuRange;
 void vk_mem_gpu_pending(uint64_t addr, uint64_t size);
 void vk_gpu_written(uint64_t addr, uint64_t size);
-void vk_gpu_written_batch(const VkGpuRange *ranges, int n);
-void vk_gpu_written_stamp_batch(const VkGpuRange *ranges, int n);
 // MKW_WB_PAR (vk_wb_par.c): fn(ctx, i) for i in [0, n) on the caller and a pool; serial when off or nested
 void vk_wb_par(int n, void (*fn)(void *, int), void *ctx);
 int vk_wb_par_threads(void);   // threads besides the caller (0: off)
@@ -414,7 +410,6 @@ const VmaDeviceMemoryCallbacks *vk_headroom_callbacks(void);
 void vk_headroom_start(void);
 void vk_tex_pool_stats(uint64_t *block_bytes, uint64_t *alloc_bytes);   // the pool's blocks and allocations (vk_tex_image.c)
 VmaPool vk_tex_pool_handle(uint32_t *type);   // the texture pool (NULL until made) and its memory type
-uint64_t vk_tex_pool_block_bytes(void);        // block size of the texture pool (0 until made)
 // Images that could not be made, since start: all, and the render targets of GPU-only pools among them (vk_tex_image.c).
 void vk_tex_failed_counts(int64_t *all, int64_t *gpu_targets);
 void vk_tex_dup_log(void);   // vk_tex_dup.c (MKW_TEX_DUP): textures with the same texels as an earlier one
@@ -473,7 +468,6 @@ void vk_sparse_tail_free(void *alloc);   // vk_defer_call target: vmaFreeMemory 
 int vk_sparse_is(VkImage img);   // 1: img is a sparse image made by vk_sparse_create
 // Tile slots live, slots that found no memory, tile blocks placed outside device-local memory (probe-vkmem, #63).
 void vk_sparse_counts(int64_t *slots, int64_t *failed, int64_t *host_blocks);
-int vk_sparse_has_pending(void);   // lock-free check before taking vk_queue_lock for vk_sparse_order(..., 2)
 void vk_sparse_binds_now(void);   // issues the pending binds (vk_upload_flush, before its batch)
 void vk_sparse_remap(uint64_t addr, uint64_t size);
 // A copy or a pass wrote the region (w == 0: the whole level) of img: counted when img is sparse.
@@ -736,7 +730,6 @@ uint64_t vk_texture_dirty_fence(uint64_t addr, uint64_t size);   // newest recor
 void vk_texture_host_rewrote(uint64_t addr);   // textures at addr: the storage's bytes again over a GPU render
 void vk_texture_write_back(uint64_t addr, uint64_t size);   // writes those images back into their storage (waits)
 void vk_texture_range_gone(uint64_t lo, uint64_t size, VmaAllocation alloc);   // vk_pool_fini: drop the images there
-void vk_texture_allocs_gone(const VmaAllocation *allocs, uint32_t nallocs);   // vk_pool_fini: batched chunk teardown
 void vk_texture_stats(uint64_t *images, uint64_t *uploads, uint64_t *reuploads);
 void vk_tex_timing_frame(uint64_t frame);   // MKW_TEX_TIMING (vk_texture.c)
 void vk_tex_reg_note(int id);
@@ -824,16 +817,12 @@ void vk_pt_flush(uint64_t frame, uint64_t frames);   // the line now, over that 
 int vk_pt_enabled(void);                             // vk_pt_on's answer without starting it
 int vk_pt_draw_mode(void);                           // MKW_PASS_TIMING=draw: marks per draw, summed by program pair
 void vk_pt_draw(VkCommandBuffer cb, const GfxShader *a, const GfxShader *b);   // before a draw or dispatch, any place
-// Runs fn(arg) on the completion thread once fence is done on the GPU (event writes, counter reports, sync state),
-// before fence_wait sees the value as done.
+// Runs fn(arg) on the completion thread once fence is done on the GPU (event writes, counter reports, sync state).
 // Callbacks run in the order they were added, after those of earlier values; a value already done runs at once there.
 void vk_completion_add(uint64_t fence, void (*fn)(void *), void *arg);
-// Same ordering, but runs after done advances and waiters are released (pure Vulkan/host resource recycling and
-// timestamp readbacks), keeping teardown off the nvnSyncWait critical path.
-void vk_completion_add_post(uint64_t fence, void (*fn)(void *), void *arg);
-// MKW_REPLAY_PAR: while a list is set on a thread, its vk_completion_add* calls go to the list instead, so the chunks
+// MKW_REPLAY_PAR: while a list is set on a thread, its vk_completion_add calls go to the list instead, so the chunks
 // recorded on several threads hand their callbacks to the queue in op order (the caller adds each entry afterwards).
-typedef struct { uint64_t fence; void (*fn)(void *); void *arg; uint8_t post; } VkCompletionEnt;
+typedef struct { uint64_t fence; void (*fn)(void *); void *arg; } VkCompletionEnt;
 typedef struct { VkCompletionEnt *e; int n, cap; } VkCompletionList;
 void vk_completion_defer(VkCompletionList *l);   // NULL: add at once again
 // gfx_vulkan_backend (vk_backend.c): presents go to a present thread and run after the submissions made before them.

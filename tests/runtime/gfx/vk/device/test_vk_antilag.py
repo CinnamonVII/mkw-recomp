@@ -58,20 +58,11 @@ static const char *cfg_value(const char *k) { return !strcmp(k, "MKW_ANTILAG") ?
 static unsigned cfg_version(void) { return version; }
 static int reflex_runs;
 static int vk_rfx_available(void) { return reflex_runs; }
-static uint64_t fake_now_ns, fake_sleep_ns;
-static uint64_t plat_now_ns(void) { return fake_now_ns; }
+static uint64_t plat_now_ns(void) { return 0; }
 static void plat_sleep_ms(int ms) { (void)ms; }
-enum { PERF_PACE = 1 };
-static uint64_t perf_begin(void) { return 1; }
-static void perf_end(int kind, uint64_t t0) { (void)kind, (void)t0; }
 
 // ---- the driver
 static void fake_update(VkDevice dev, const VkAntiLagDataAMD *d) {
-    if (d->mode == VK_ANTI_LAG_MODE_ON_AMD && d->pPresentationInfo &&
-        d->pPresentationInfo->stage == VK_ANTI_LAG_STAGE_INPUT_AMD && fake_sleep_ns) {
-        fake_now_ns += fake_sleep_ns;
-        fake_sleep_ns = 0;
-    }
     printf("update mode %d maxfps %u device %d", (int)d->mode, d->maxFPS, dev == the_ctx.device);
     if (d->pPresentationInfo)
         printf(" %s %llu\n", d->pPresentationInfo->stage == VK_ANTI_LAG_STAGE_INPUT_AMD ? "input" : "present",
@@ -91,7 +82,7 @@ static PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice d, const char *name) {
 
 #include "antilag.inc"
 
-// OP ARG...: have 0|1 | init EXT ENTRY | cfg ANTILAG REFLEX | rfx 0|1 | now MS | sleep MS | active | start ID | present ID | menu | shutdown | noctx
+// OP ARG...: have 0|1 | init EXT ENTRY | cfg ANTILAG REFLEX | rfx 0|1 | start ID | present ID | menu | shutdown | noctx
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         const char *op = argv[i];
@@ -101,9 +92,6 @@ int main(int argc, char **argv) {
         } else if (!strcmp(op, "have")) the_ctx.anti_lag_have = atoi(argv[++i]);
         else if (!strcmp(op, "cfg")) antilag = argv[i + 1], reflex = argv[i + 2], version++, i += 2;
         else if (!strcmp(op, "rfx")) reflex_runs = atoi(argv[++i]);
-        else if (!strcmp(op, "now")) fake_now_ns = strtoull(argv[++i], NULL, 10) * 1000000ull;
-        else if (!strcmp(op, "sleep")) fake_sleep_ns = strtoull(argv[++i], NULL, 10) * 1000000ull;
-        else if (!strcmp(op, "active")) printf("active %d\n", vk_al_active());
         else if (!strcmp(op, "start")) vk_al_frame_start(strtoull(argv[++i], NULL, 10));
         else if (!strcmp(op, "present")) vk_al_present(strtoull(argv[++i], NULL, 10));
         else if (!strcmp(op, "menu")) printf("menu %d\n", vk_al_menu_state());
@@ -120,7 +108,9 @@ int main(int argc, char **argv) {
 def exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
     cuts = {
         "ext.inc": srccut.between(HEADER, "#define VK_AMD_anti_lag 1\n", "#endif\n\n#ifdef __cplusplus"),
-        "antilag.inc": srccut.between(SOURCE, "#define AL_HITCH_NS", "void vk_al_shutdown(")
+        "antilag.inc": srccut.between(
+            SOURCE, "static struct {\n    PFN_vkAntiLagUpdateAMD update;", "void vk_al_shutdown("
+        )
         + srccut.function(SOURCE, "void vk_al_shutdown("),
     }
     return srccut.build(tmp_path_factory.mktemp("antilag"), HARNESS, cuts, flags=("-std=gnu11", "-Wall", "-Werror"))
@@ -225,36 +215,3 @@ def test_after_the_shutdown_nothing_reaches_the_driver_and_a_new_device_starts_a
         "1 maxfps 0 device 1 present 7",  # frame 5 was the old device's
     ]
     assert "menu 2" in out  # between the two devices
-
-
-def test_active_tracks_on_off_and_shutdown(exe: Path) -> None:
-    out = run(exe, "init", "1", "1", "active", "cfg", "on", "off", "start", "1", "active", "shutdown", "active")
-    assert [x for x in out if x.startswith("active")] == ["active 0", "active 1", "active 0"]
-
-
-def test_hitch_gap_resets_driver_history_and_skips_stale_present(exe: Path) -> None:
-    ops = ("init", "1", "1", "cfg", "on", "off", "now", "100", "start", "5")
-    out = run(exe, *ops, "now", "200", "start", "6", "present", "5", "present", "6")
-    assert updates(out) == [
-        "1 maxfps 0 device 1 input 5",
-        "2 maxfps 0 device 1 no stage",  # flushed after 100 ms gap (>= 80 ms)
-        "1 maxfps 0 device 1 input 6",
-        "1 maxfps 0 device 1 present 6",  # stale frame 5 skipped
-    ]
-    assert any("reset after 100.0 ms frame gap" in x for x in out)
-
-
-def test_long_driver_sleep_resets_driver_history_and_backs_off(exe: Path) -> None:
-    ops = ("init", "1", "1", "cfg", "on", "off", "now", "100", "sleep", "40", "start", "5")
-    out = run(exe, *ops, "active", "present", "5", "now", "160", "start", "6", "present", "6",
-              "now", "200", "start", "124", "present", "124",
-              "now", "240", "sleep", "40", "start", "125", "active", "start", "424", "start", "425", "active")
-    assert updates(out) == [
-        "1 maxfps 0 device 1 input 5",
-        "2 maxfps 0 device 1 no stage",  # flushed and paused 120 frames after 40 ms sleep (>= 35 ms)
-        "1 maxfps 0 device 1 input 125",  # resumes once backoff expires (frame 5 + 120)
-        "2 maxfps 0 device 1 no stage",  # second strike pauses 300 frames (125 + 300 = 425)
-        "1 maxfps 0 device 1 input 425",
-    ]
-    assert [x for x in out if x.startswith("active")] == ["active 0", "active 0", "active 1"]
-    assert any("reset after 40.0 ms driver sleep; paused 120 frames" in x for x in out)

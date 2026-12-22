@@ -199,49 +199,6 @@ static void written_stamp(uint64_t addr, uint64_t size, int cpu) {
 void vk_guest_written(uint64_t addr, uint64_t size) { written_stamp(addr, size, 1); }
 void vk_gpu_written_stamp(uint64_t addr, uint64_t size) { written_stamp(addr, size, 0); }
 
-void vk_gpu_written_stamp_batch(const VkGpuRange *ranges, int n) {
-    if (n <= 0) return;
-    if (n == 1) { written_stamp(ranges[0].addr, ranges[0].size, 0); return; }
-    uint64_t lo_buf[64], hi_buf[64];
-    uint64_t *los = n <= 64 ? lo_buf : malloc((size_t)n * sizeof *los);
-    uint64_t *his = n <= 64 ? hi_buf : malloc((size_t)n * sizeof *his);
-    if (!los || !his) {
-        if (los != lo_buf) free(los);
-        if (his != hi_buf) free(his);
-        for (int i = 0; i < n; i++) written_stamp(ranges[i].addr, ranges[i].size, 0);
-        return;
-    }
-    int m = 0;
-    for (int i = 0; i < n; i++) {
-        uint64_t addr = ranges[i].addr, size = ranges[i].size;
-        if (!size || nvn_gpu_only(addr)) continue;
-        uint64_t lo = addr & ~0xfffull, hi = (addr + size + 0xfff) & ~0xfffull;
-        mem_marks_covered(lo, hi - lo);
-        los[m] = lo, his[m] = hi, m++;
-    }
-    if (m) {
-        if (plat_mutex_trylock(&gen_lock)) {
-            gen_drain();
-            uint32_t g = ++gen_now;
-            for (int i = 0; i < m; i++) stamp_range(los[i], his[i], g, 0);
-            plat_mutex_unlock(&gen_lock);
-        } else {
-            plat_mutex_lock(&gstamp_lock);
-            for (int i = 0; i < m; i++) {
-                if (ngstamp && gstamp[ngstamp - 1].lo == los[i] && gstamp[ngstamp - 1].hi == his[i] &&
-                    !gstamp[ngstamp - 1].cpu)
-                    continue;
-                if (ngstamp == cgstamp) vk_mem_grow((void **)&gstamp, &cgstamp, sizeof *gstamp);
-                gstamp[ngstamp++] = (GStamp){los[i], his[i], 0};
-            }
-            __atomic_store_n(&gstamp_n, ngstamp, __ATOMIC_RELEASE);
-            plat_mutex_unlock(&gstamp_lock);
-        }
-    }
-    if (los != lo_buf) free(los);
-    if (his != hi_buf) free(his);
-}
-
 int vk_mem_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) {
     if (!size) { *now = since; return 0; }
     uint64_t lo = addr & ~0xfffull, hi = (addr + size + 0xfff) & ~0xfffull;

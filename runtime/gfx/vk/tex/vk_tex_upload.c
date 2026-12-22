@@ -254,279 +254,6 @@ static void upload(Tex *e) {
     tt_end(TT_UPLOAD, t0);
 }
 
-// Shared deswizzle perf counters (MKW_TRACE=perf), updated by upload_ and vk_tex_upload_batch.
-static volatile int64_t dz_ns[2], dz_bytes[2];
-static volatile int32_t dz_n;
-
-static void dz_perf_note(int split, uint64_t raw_all, uint64_t dt_ns) {
-    if (!(rt_trace & RT_TRACE_PERF)) return;
-    __atomic_add_fetch(&dz_ns[split], (int64_t)dt_ns, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&dz_bytes[split], (int64_t)raw_all, __ATOMIC_RELAXED);
-    if (plat_inc32(&dz_n) % 256 == 0)
-        rt_log("perf: upload deswizzle: %d uploads; over the texture workers %.1f MiB in %.1f ms, on the caller "
-               "(under %llu KiB) %.1f MiB in %.1f ms", dz_n, dz_bytes[1] / 1048576.0, dz_ns[1] / 1e6,
-               UP_PAR_MIN >> 10, dz_bytes[0] / 1048576.0, dz_ns[0] / 1e6);
-}
-
-// Eligibility for vk_tex_upload_batch: small (< UP_PAR_MIN) mirrored uploads (first-time or dirty re-uploads) with
-// no linear/RGB/CPU-ASTC/texpre/dtwin/trace paths.
-int vk_tex_batch_eligible(const Tex *e) {
-    if (!e || e->released || !e->pub.mirrored || e->pub.gpu_owned || e->pf || e->texpre_ticket || e->dtwin.image)
-        return 0;
-    const tex_t *t = &e->t;
-    const nvn_texdesc *d = &t->d;
-    int bw, bh;
-    if (!t->mem || !t->L.size || t->L.size >= UP_PAR_MIN || nvn_tex_is_linear(d) || e->f.expand_rgb) return 0;
-    if (!nvn_fmt_bpb(d->format, &bw, &bh)) return 0;
-    if (e->f.astc_bw && (!vk_astc_gpu() || vk_astc_mode() == VK_ASTC_CHECK ||
-                         (e->f.astc_bc7 && !e->pub.drop && vk_texpre_on())))
-        return 0;
-    if (trace_addr == 1) {
-        const char *env = cfg_get("MKW_TRACE_ADDR");
-        trace_addr = env && !strcmp(env, "all") ? UINT64_MAX : env && *env ? strtoull(env, NULL, 16) : 0;
-    }
-    if (trace_addr) return 0;
-    return 1;
-}
-
-typedef struct {
-    const nvn_texdesc *d;
-    const void *mem;
-    uint8_t *dst;
-    size_t pitch;
-    uint32_t level, layer, band, first;
-    int bad;
-} BatchPart;
-
-typedef struct {
-    BatchPart *pt;
-    uint32_t n;
-} BatchJob;
-
-static void batch_deswizzle(void *ctx, uint32_t i) {
-    const BatchJob *J = ctx;
-    uint32_t lo = 0, hi = J->n - 1;
-    while (lo < hi) {
-        uint32_t mid = (lo + hi + 1) / 2;
-        if (J->pt[mid].first <= i) lo = mid; else hi = mid - 1;
-    }
-    BatchPart *q = &J->pt[lo];
-    if (!q->band) {
-        q->bad = nvn_deswizzle(q->d, q->level, q->layer, q->mem, q->dst, q->pitch) != 0;
-        return;
-    }
-    uint32_t r0 = (i - q->first) * q->band;
-    nvn_deswizzle_rows(q->d, q->level, q->layer, q->mem, q->dst, q->pitch, r0, r0 + q->band, NULL);
-}
-
-static void note_storage(Tex *e);
-
-// Uploads a batch of small (< UP_PAR_MIN) first-time mirrored textures together: one staging allocation and one
-// tex_par_for() deswizzle per UP_CHUNK (8 MiB) group, and one barrier pair for all non-ASTC copies in each group.
-// Caller holds tex_lock (without slots_lock) and has already stamped e->wgen from the submission's write-watch snapshot.
-void vk_tex_upload_batch(Tex **es, int n) {
-    static volatile int32_t n_bad, n_undecoded;
-    if (n <= 0) return;
-    typedef struct {
-        Tex *e;
-        uint32_t levels, layers, rg0, nr, ar0, pt0;
-        int bw, bh, bpb, astc, is3d, one_d;
-        uint64_t total, raw_all;
-    } BMeta;
-    BMeta *meta = calloc((size_t)n, sizeof *meta);
-    if (!meta) rt_fatal("vk: out of memory (upload batch)");
-    for (int g0 = 0, g1; g0 < n; g0 = g1) {
-        uint64_t gtotal = 0, graw = 0;
-        uint32_t nrg = 0, nar = 0;
-        for (g1 = g0; g1 < n; g1++) {
-            Tex *e = es[g1];
-            const nvn_texdesc *d = &e->t.d;
-            int bw = 0, bh = 0, bpb = nvn_fmt_bpb(d->format, &bw, &bh);
-            int is3d = d->target == NVN_TEXTURE_TARGET_3D, one_d = e->pub.type == VK_IMAGE_TYPE_1D;
-            uint32_t levels = e->pub.levels, layers = e->pub.layers, drop = e->pub.drop;
-            uint64_t tex_bytes = 0, tex_raw = 0;
-            for (uint32_t lv = 0; lv < levels; lv++)
-                for (uint32_t ly = 0; ly < layers; ly++) {
-                    uint32_t w = mip(d->width, lv + drop), h = one_d ? 1 : mip(d->height, lv + drop),
-                             sl = is3d ? mip(d->depth, lv + drop) : 1;
-                    uint64_t raw = (uint64_t)(w + bw - 1) / bw * bpb * ((h + bh - 1) / bh) * sl;
-                    tex_bytes += (raw + 15) & ~15ull;
-                    tex_raw += raw;
-                }
-            if (g1 > g0 && gtotal + tex_bytes > UP_CHUNK) break;
-            int astc = e->f.astc_bw != 0;
-            meta[g1] = (BMeta){e, levels, layers, nrg, levels * layers, nar, nrg, bw, bh, bpb, astc, is3d, one_d,
-                               tex_bytes, tex_raw};
-            gtotal += tex_bytes;
-            graw += tex_raw;
-            nrg += levels * layers;
-            if (astc) nar += levels * layers;
-        }
-        uint64_t p0 = perf_begin();
-        for (int i = g0; i < g1; i++) {
-            Tex *e = meta[i].e;
-            e->texpre_ticket = 0;
-            if (e->t.L.size) mem_spill_thaw((uint64_t)(uintptr_t)e->t.mem, (uint64_t)(uintptr_t)e->t.mem + e->t.L.size);
-            if (!e->n_up && !e->pub.gpu_owned) vk_tex_dup_note(e);
-            note_storage(e);
-        }
-        uint64_t tf = tt_begin();
-        vk_upload_flush_over(g0 ? UP_FLUSH : (64ull << 20));
-        tt_end(TT_FLUSH, tf);
-        VkBuffer sb = VK_NULL_HANDLE;
-        uint8_t *stg = NULL;
-        uint64_t ts = tt_begin();
-        VkCommandBuffer cb = vk_upload_begin_staging(gtotal, &sb, (void **)&stg);
-        tt_end(TT_STAGE, ts);
-        VkBufferImageCopy *rg = calloc(nrg, sizeof *rg);
-        VkAstcRegion *ar = nar ? calloc(nar, sizeof *ar) : NULL;
-        BatchPart *pt = calloc(nrg, sizeof *pt);
-        if (!rg || (nar && !ar) || !pt) rt_fatal("vk: out of memory (upload batch)");
-        VkDeviceSize off = 0;
-        uint32_t items = 0, any_copy = 0;
-        for (int i = g0; i < g1; i++) {
-            BMeta *m = &meta[i];
-            Tex *e = m->e;
-            const nvn_texdesc *d = &e->t.d;
-            uint32_t drop = e->pub.drop, k = 0;
-            if (!m->astc) any_copy = 1;
-            for (uint32_t lv = 0; lv < m->levels; lv++)
-                for (uint32_t ly = 0; ly < m->layers; ly++, k++) {
-                    uint32_t w = mip(d->width, lv + drop), h = m->one_d ? 1 : mip(d->height, lv + drop),
-                             sl = m->is3d ? mip(d->depth, lv + drop) : 1;
-                    uint32_t rb = (w + (uint32_t)m->bw - 1) / (uint32_t)m->bw * (uint32_t)m->bpb;
-                    uint32_t rows = (h + (uint32_t)m->bh - 1) / (uint32_t)m->bh, all = 0;
-                    uint64_t raw = (uint64_t)rb * rows * sl;
-                    rg[m->rg0 + k] = (VkBufferImageCopy){
-                        .bufferOffset = off,
-                        .bufferRowLength = m->astc ? 0 : rb / (uint32_t)m->bpb * (uint32_t)m->bw,
-                        .bufferImageHeight = m->astc ? 0 : rows * (uint32_t)m->bh,
-                        .imageSubresource = {e->pub.aspect, lv, ly, 1},
-                        .imageExtent = {w, h, sl}};
-                    BatchPart *q = &pt[m->pt0 + k];
-                    q->d = d, q->mem = e->t.mem, q->dst = stg + off, q->pitch = rb;
-                    q->level = lv + drop, q->layer = ly, q->first = items;
-                    if (!nvn_deswizzle_rows(d, q->level, ly, e->t.mem, q->dst, rb, 0, 0, &all) && all)
-                        q->band = UP_BAND / rb ? UP_BAND / rb : 1;
-                    items += q->band ? (all + q->band - 1) / q->band : 1;
-                    if (m->astc)
-                        ar[m->ar0 + k] = (VkAstcRegion){.src = off, .w = w, .h = h, .slices = sl, .level = lv, .layer = ly};
-                    off += (raw + 15) & ~15ull;
-                }
-        }
-        BatchJob job = {pt, nrg};
-        uint64_t dz0 = plat_now_ns();
-        int split = graw >= (128u << 10) && items >= 2;
-        if (split) tex_par_for(items, batch_deswizzle, &job);
-        else for (uint32_t it = 0; it < items; it++) batch_deswizzle(&job, it);
-        uint64_t dz_dt = plat_now_ns() - dz0;
-        if (tex_tt_on) __atomic_add_fetch(&tex_tt[TT_DESW], (int64_t)dz_dt, __ATOMIC_RELAXED);
-        dz_perf_note(split, graw, dz_dt);
-        for (int i = g0; i < g1; i++) {
-            BMeta *m = &meta[i];
-            Tex *e = m->e;
-            if (vk_pool_diag_on()) {
-                const pool_t *p = nvn_pool_find(e->pub.addr, 1);
-                if (p) vk_pool_diag_note(p->flags, 1, m->raw_all);
-                if (p && m->astc) vk_pool_diag_note(p->flags, 3, m->raw_all);
-            }
-            for (uint32_t k = 0; k < m->nr; k++) {
-                uint32_t lv = k / m->layers, ly = k % m->layers;
-                VkBufferImageCopy *r = &rg[m->rg0 + k];
-                BatchPart *q = &pt[m->pt0 + k];
-                uint32_t rb = (r->imageExtent.width + (uint32_t)m->bw - 1) / (uint32_t)m->bw * (uint32_t)m->bpb;
-                uint32_t rows = (r->imageExtent.height + (uint32_t)m->bh - 1) / (uint32_t)m->bh;
-                if (q->bad) {
-                    log_limited(&n_bad, "texture %#llx fmt %#x target %d: level %u layer %u has no CPU layout; uploaded as zeros",
-                                (unsigned long long)e->pub.addr, e->t.d.format, e->t.d.target, lv, ly);
-                    memset(q->dst, 0, (size_t)rb * rows * r->imageExtent.depth);
-                }
-                if (!m->astc && lv == 0 && ly == 0 && r->imageExtent.depth == 1 &&
-                    glyphs_apply(e->pub.addr, e->t.d.format, r->imageExtent.width, r->imageExtent.height, q->dst, rb)) {
-                    g_glyph_addr = e->pub.addr;
-                    g_glyph_gen = glyphs_generation();
-                    __atomic_store_n(&g_glyph_known, 1, __ATOMIC_RELEASE);
-                }
-            }
-        }
-        // Single barrier pair for all non-ASTC copies in this group.
-        if (any_copy) {
-            barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-            for (int i = g0; i < g1; i++) {
-                BMeta *m = &meta[i];
-                if (!m->astc)
-                    vkCmdCopyBufferToImage(cb, sb, m->e->pub.image, VK_IMAGE_LAYOUT_GENERAL, m->nr, rg + m->rg0);
-            }
-            barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
-        }
-        // ASTC textures share vk_astc.c's scratch buffer, so each call stays bracketed as in upload_().
-        for (int i = g0; i < g1; i++) {
-            BMeta *m = &meta[i];
-            if (!m->astc) continue;
-            Tex *e = m->e;
-            barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-            uint64_t a0 = perf_begin(), tq = tt_begin();
-            struct timespec cpu0;
-            if (tq) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu0);
-            int na = (int)m->nr;
-            VkAstcRegion *q = ar + m->ar0;
-            if (m->layers > 1) {
-                int out = 0;
-                for (int r = 0; r < na; r++) {
-                    VkAstcRegion *prev = out ? &q[out - 1] : NULL;
-                    uint32_t pl = prev ? (prev->layers ? prev->layers : 1) : 0;
-                    if (prev && q[r].slices == 1 && prev->level == q[r].level && prev->w == q[r].w &&
-                        prev->h == q[r].h && prev->layer + pl == q[r].layer && (pl > 1 || prev->slices == 1) &&
-                        prev->src + region_in_bytes(prev, e->f.astc_bw, e->f.astc_bh) == q[r].src) {
-                        prev->layers = pl + 1, prev->slices = pl + 1;
-                        continue;
-                    }
-                    q[out++] = q[r];
-                }
-                na = out;
-            }
-            if (e->pub.astc_store)
-                vk_astc_store_next(mip(e->t.d.width, e->pub.drop), m->one_d ? 1 : mip(e->t.d.height, e->pub.drop));
-            int checked = vk_astc_record(cb, sb, gtotal, q, na, e->f.astc_bw, e->f.astc_bh, e->f.astc_srgb,
-                                         e->pub.image, e->pub.aspect, e->f.astc_bc7, VK_NULL_HANDLE);
-            perf_end(PERF_ASTC, a0);
-            tt_end(TT_ASTC, tq);
-            if (tq) {
-                struct timespec cpu1;
-                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu1);
-                __atomic_add_fetch(&tex_tt[TT_ASTC_CPU], (int64_t)(cpu1.tv_sec - cpu0.tv_sec) * 1000000000 +
-                                   (cpu1.tv_nsec - cpu0.tv_nsec), __ATOMIC_RELAXED);
-                __atomic_add_fetch(&tex_tt[TT_ASTC_REG], (int64_t)na, __ATOMIC_RELAXED);
-                __atomic_add_fetch(&tex_tt[TT_ASTC_CALLS], 1, __ATOMIC_RELAXED);
-            }
-            if (!checked)
-                log_limited(&n_undecoded, "ASTC texture %#llx (fmt %#x %ux%u) not decoded on the GPU: left as it was",
-                            (unsigned long long)e->pub.addr, e->t.d.format, e->t.d.width, e->t.d.height);
-            barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
-        }
-        vk_upload_end();
-        free(pt), free(ar), free(rg);
-        for (int i = g0; i < g1; i++) {
-            Tex *e = meta[i].e;
-            int was_up = e->uploaded;
-            e->wt_n = 0;
-            e->uploaded = 1;
-            e->n_up++;
-            e->checked = submit_epoch;
-            e->seen = submit_epoch;
-            if (was_up) {
-                n_reuploads++;
-                perf_count(PERF_CNT_TEX_REUP);
-            } else {
-                __atomic_add_fetch(&n_uploads, 1, __ATOMIC_RELAXED);
-                perf_count(PERF_CNT_TEX_UP);
-            }
-        }
-        perf_end(PERF_TEX, p0);
-    }
-    free(meta);
-}
-
 static void upload_(Tex *e) {
     static volatile int32_t n_bad, n_undecoded;
     e->texpre_ticket = 0;
@@ -537,7 +264,6 @@ static void upload_(Tex *e) {
     const nvn_texdesc *d = &t->d;
     int bw, bh, bpb = nvn_fmt_bpb(d->format, &bw, &bh);
     if (!bpb || !t->mem) return;
-    if (t->L.size) mem_spill_thaw((uint64_t)(uintptr_t)t->mem, (uint64_t)(uintptr_t)t->mem + t->L.size);
     if (!e->n_up && !e->pub.gpu_owned) vk_tex_dup_note(e);
     uint64_t p0 = perf_begin(), u0 = kern_now_ns();
     int linear = nvn_tex_is_linear(d), is3d = d->target == NVN_TEXTURE_TARGET_3D, one_d = e->pub.type == VK_IMAGE_TYPE_1D;
@@ -552,11 +278,8 @@ static void upload_(Tex *e) {
     uint64_t wb_h = 0, wb_size = 0;   // the cache missed: the texture's hash and BC bytes, for the write-back
     int wb_try = agpu && e->f.astc_bc7 && !acheck && !linear && !drop && vk_texpre_on();
     if (wb_try && upload_texpre(e, levels, layers, &wb_h, &wb_size)) goto counted;
-#define UP_STACK_N 16u
-    VkBufferImageCopy rg_buf[UP_STACK_N];
-    VkBufferImageCopy *rg = n <= UP_STACK_N ? (memset(rg_buf, 0, n * sizeof *rg), rg_buf) : calloc(n, sizeof *rg);
-    VkAstcRegion ar_buf[UP_STACK_N];
-    VkAstcRegion *ar = !agpu ? NULL : n <= UP_STACK_N ? (memset(ar_buf, 0, n * sizeof *ar), ar_buf) : calloc(n, sizeof *ar);
+    VkBufferImageCopy *rg = calloc(n, sizeof *rg);
+    VkAstcRegion *ar = agpu ? calloc(n, sizeof *ar) : NULL;
     VkDeviceSize total = 0, decoded = 0;
     for (uint32_t lv = 0; lv < levels; lv++)
         for (uint32_t ly = 0; ly < layers; ly++) {
@@ -593,17 +316,14 @@ static void upload_(Tex *e) {
         if (tex_pf_thread) {
             if (!(stg = vk_staging_try(gtotal, &sb, &salloc))) {
                 tex_pf_failed = 1;
-                if (ar != ar_buf) free(ar);
-                if (rg != rg_buf) free(rg);
+                free(ar), free(rg);
                 return;
             }
         } else {
             cb = vk_upload_begin_staging(gtotal, &sb, (void **)&stg);
         }
         tt_end(TT_STAGE, ts);
-        UpPart pt_buf[UP_STACK_N];
-        uint32_t gn = g1 - g0;
-        UpPart *pt = gn <= UP_STACK_N ? (memset(pt_buf, 0, gn * sizeof *pt), pt_buf) : calloc(gn, sizeof *pt);
+        UpPart *pt = calloc(g1 - g0, sizeof *pt);
         uint32_t items = 0;
         uint64_t raw_all = 0;
         for (k = g0; k < g1; k++) {
@@ -630,7 +350,17 @@ static void upload_(Tex *e) {
             if (p) vk_pool_diag_note(p->flags, 1, raw_all);
             if (p && astc) vk_pool_diag_note(p->flags, 3, raw_all);
         }
-        dz_perf_note(raw_all >= UP_PAR_MIN, raw_all, plat_now_ns() - dz0);
+        if (rt_trace & RT_TRACE_PERF) {   // MKW_TRACE=perf: the deswizzle's wall time on this thread, split and not
+            static volatile int64_t dz_ns[2], dz_bytes[2];
+            static volatile int32_t dz_n;
+            int split = raw_all >= UP_PAR_MIN;
+            __atomic_add_fetch(&dz_ns[split], (int64_t)(plat_now_ns() - dz0), __ATOMIC_RELAXED);
+            __atomic_add_fetch(&dz_bytes[split], (int64_t)raw_all, __ATOMIC_RELAXED);
+            if (plat_inc32(&dz_n) % 256 == 0)
+                rt_log("perf: upload deswizzle: %d uploads; over the texture workers %.1f MiB in %.1f ms, on the caller "
+                       "(under %llu KiB) %.1f MiB in %.1f ms", dz_n, dz_bytes[1] / 1048576.0, dz_ns[1] / 1e6,
+                       UP_PAR_MIN >> 10, dz_bytes[0] / 1048576.0, dz_ns[0] / 1e6);
+        }
         for (k = g0; k < g1; k++) {
             uint32_t lv = k / layers, ly = k % layers;
             uint32_t w = rg[k].imageExtent.width, h = rg[k].imageExtent.height, sl = rg[k].imageExtent.depth;
@@ -664,7 +394,7 @@ static void upload_(Tex *e) {
             }
             free(tmp);
         }
-        if (pt != pt_buf) free(pt);
+        free(pt);
         if (tex_pf_thread) {   // its staging goes with the batch it is recorded in (the batch counts as its last user)
             vmaFlushAllocation(vk_ctx()->vma, salloc, 0, VK_WHOLE_SIZE);
             cb = vk_upload_begin();
@@ -739,8 +469,8 @@ static void upload_(Tex *e) {
         vmaDestroyBuffer(vk_ctx()->vma, rbuf, ralloc);
     }
     free(raw_copy);
-    if (ar != ar_buf) free(ar);
-    if (rg != rg_buf) free(rg);
+    free(ar);
+    free(rg);
 counted:;
     uint64_t dt = kern_now_ns() - u0;
     if (e->uploaded) {

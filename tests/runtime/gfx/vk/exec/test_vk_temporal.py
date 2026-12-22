@@ -58,7 +58,6 @@ int main(int argc, char **argv) {
 MACHINE = r"""
 #include <stdarg.h>
 #include <stddef.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,7 +65,6 @@ static struct {
     int engine, asked, fsr4_failed, warned_scene, kart, debug, preset;
     unsigned cfg_seen;
     float jsign[2], sharp, cas;
-    uint64_t frame, active_frame;
 } T = {.cfg_seen = ~0u};
 static struct { int dlss; } N;
 static int version, ffx_ok = 1, fsr4_ok = 1, fsr4_loads, vk_usnap_host_wanted;
@@ -497,39 +495,3 @@ def test_use_fence_keeps_the_largest_across_threads(tmp_path: Path) -> None:
     for site in ("vk_tmp_sampled", "int vk_tmp_target("):
         head = "void vk_tmp_sampled(" if site == "vk_tmp_sampled" else site
         assert "use_fence_max(" in srccut.function(SOURCE, head), site  # no plain read-modify-write left
-
-
-IN_ORDER = r"""
-#include <assert.h>
-#include <stdint.h>
-#include <stdio.h>
-
-#define TMP_IDLE_FRAMES 120u
-enum { VK_TMP_OFF = 0, VK_TMP_FSR3 = 2 };
-static struct { int engine; uint64_t frame, active_frame; } T;
-#include "in_order.inc"
-
-int main(void) {
-    T.engine = VK_TMP_OFF, T.frame = 10, T.active_frame = 10;
-    assert(vk_tmp_in_order() == 0);
-
-    T.engine = VK_TMP_FSR3, T.frame = 10, T.active_frame = 10;
-    assert(vk_tmp_in_order() == 1);
-    T.frame = 130;
-    assert(vk_tmp_in_order() == 1);   // exactly 120 frames idle: still in-order
-    T.frame = 131;
-    assert(vk_tmp_in_order() == 0);   // past 120 frames idle: re-enable MKW_REPLAY_PAR
-    T.active_frame = 131;
-    assert(vk_tmp_in_order() == 1);   // refreshed on SMAA blend / upscale
-
-    puts("ok");
-    return 0;
-}
-"""
-
-
-def test_in_order_releases_replay_par_when_temporal_is_idle(tmp_path: Path) -> None:
-    cut = srccut.function(SOURCE, "int vk_tmp_in_order(void) {")
-    exe = srccut.build(tmp_path, IN_ORDER, {"in_order.inc": cut}, flags=("-std=gnu11", "-Wall", "-Werror"))
-    r = srccut.run(exe)
-    assert r.returncode == 0 and r.stdout == "ok\n", r.stdout + r.stderr

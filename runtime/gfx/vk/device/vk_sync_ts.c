@@ -96,7 +96,7 @@ void vk_ts_close(VkCommandBuffer cb, int pair, uint64_t fence) {
     TsRead *t = malloc(sizeof *t);
     if (!t) rt_fatal("vk: out of memory");
     t->pair = (uint32_t)pair, t->fence = fence;
-    vk_completion_add_post(fence, ts_read_cb, t);
+    vk_completion_add(fence, ts_read_cb, t);
 }
 
 // The pair of the part being recorded.

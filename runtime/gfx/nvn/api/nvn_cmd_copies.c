@@ -359,60 +359,11 @@ uint64_t cmd_copy_touch(uint64_t handle, uint64_t now, const char *what) {
     plat_mutex_lock_shared(&copy_lock);
     copy_prefix *pf = copy_find(handle);
     uint64_t bytes = 0;
-    if (pf) {
-        if (__atomic_load_n(&pf->used_at, __ATOMIC_RELAXED) != now)
-            __atomic_store_n(&pf->used_at, now, __ATOMIC_RELAXED);
-        bytes = pf->bytes;
-    }
+    if (pf) __atomic_store_n(&pf->used_at, now, __ATOMIC_RELAXED), bytes = pf->bytes;
     plat_mutex_unlock_shared(&copy_lock);
     if (!pf) rt_fatal("nvn: %s: command handle %#llx is not a live recording (released or never recorded)", what,
                       (unsigned long long)handle);
     return bytes;
-}
-
-// Same as cmd_copy_touch, also returning the copy's submit-time op offset side-list under the same lock hold.
-uint64_t cmd_copy_touch_info(uint64_t handle, uint64_t now, const char *what, const uint32_t **def_offs,
-                             uint32_t *def_n, int *def_valid) {
-    plat_mutex_lock_shared(&copy_lock);
-    copy_prefix *pf = copy_find(handle);
-    uint64_t bytes = 0;
-    const uint32_t *offs = NULL;
-    uint32_t n = 0;
-    int valid = 0;
-    if (pf) {
-        if (__atomic_load_n(&pf->used_at, __ATOMIC_RELAXED) != now)
-            __atomic_store_n(&pf->used_at, now, __ATOMIC_RELAXED);
-        bytes = pf->bytes;
-        offs = pf->def_offs;
-        n = pf->def_n;
-        valid = (int)pf->def_valid;
-    }
-    plat_mutex_unlock_shared(&copy_lock);
-    if (!pf) rt_fatal("nvn: %s: command handle %#llx is not a live recording (released or never recorded)", what,
-                      (unsigned long long)handle);
-    *def_offs = offs;
-    *def_n = n;
-    *def_valid = valid;
-    return bytes;
-}
-
-// Batched variant of cmd_copy_touch: acquires copy_lock shared once for all n handles and skips dirty stores when
-// used_at already equals now. bytes_out may be NULL when the caller only needs to mark handles used.
-void cmd_copy_touch_batch(const uint64_t *handles, int n, uint64_t now, const char *what, uint64_t *bytes_out) {
-    if (n <= 0) return;
-    int bad = -1;
-    plat_mutex_lock_shared(&copy_lock);
-    for (int i = 0; i < n; i++) {
-        copy_prefix *pf = copy_find(handles[i]);
-        if (!pf) { bad = i; break; }
-        if (__atomic_load_n(&pf->used_at, __ATOMIC_RELAXED) != now)
-            __atomic_store_n(&pf->used_at, now, __ATOMIC_RELAXED);
-        if (bytes_out) bytes_out[i] = pf->bytes;
-    }
-    plat_mutex_unlock_shared(&copy_lock);
-    if (bad >= 0)
-        rt_fatal("nvn: %s: command handle %#llx is not a live recording (released or never recorded)", what,
-                 (unsigned long long)handles[bad]);
 }
 
 // The records of the recording [p, p + n), OP_BEGIN to OP_END, each of a known kind and inside it.

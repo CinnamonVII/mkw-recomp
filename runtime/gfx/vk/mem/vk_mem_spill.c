@@ -24,21 +24,9 @@
 
 #define STEP (2ull << 20)
 
-static uint32_t spill_age_ms = 10000;
-
 static uint32_t knob_ms(const char *name, uint32_t def) {
     const char *e = cfg_get(name);
     return e && *e ? (uint32_t)strtoul(e, NULL, 10) : def;
-}
-
-// Exponential backoff for a 2 MiB step that was previously spilled and faulted/thawed back in:
-// default age_ms=10s -> 60s, 120s, 240s, 480s (capped at 600s), stopping hot-pool disk thrashing.
-static uint32_t spill_backoff_ms(uint32_t age_ms, uint32_t strikes) {
-    if (!strikes) return 0;
-    uint32_t shift = strikes - 1 < 4 ? strikes - 1 : 4;
-    uint64_t base = age_ms ? (uint64_t)age_ms * 6u : 60000u;
-    uint64_t ms = base << shift;
-    return ms > 600000u ? 600000u : (uint32_t)ms;
 }
 
 // MKW_MEM_SPILL_ANY=1 (diagnosis): every lazy pool, CPU-accessible ones too, to measure what the game reads back.
@@ -50,9 +38,6 @@ static int eligible(const PoolRec *r) {
 
 // One step of the pool keyed key at [lo, hi): spilled only if the pool is still there and still eligible.
 static uint64_t spill_step(const pool_t *key, uint64_t lo, uint64_t hi) {
-    uint32_t strikes = 0;
-    uint32_t filled = mem_spill_filled_info(lo, hi, &strikes);
-    if (filled && (uint32_t)(plat_now_ms() - filled) < spill_backoff_ms(spill_age_ms, strikes)) return 0;
     uint64_t done = 0;
     uint32_t now;
     vk_mem_changed(lo, hi - lo, 0, &now);
@@ -70,7 +55,6 @@ static void sweep_main(void *arg) {
     int cap = 0;
     int64_t last[5] = {0};
     uint32_t sweep_ms = knob_ms("MKW_MEM_SPILL_SWEEP_MS", 5000), age_ms = knob_ms("MKW_MEM_SPILL_AGE_MS", 10000);
-    spill_age_ms = age_ms;
     uint32_t mib_s = knob_ms("MKW_MEM_SPILL_MIB_S", 32);
     __atomic_store_n(&spill_any, (int)knob_ms("MKW_MEM_SPILL_ANY", 0) != 0, __ATOMIC_RELAXED);
     for (;;) {

@@ -190,35 +190,21 @@ void vk_pool_fini(pool_t *p) {
     // Images cut from this range go first; a used buffer or memory waits until the GPU is done with it, since the
     // guest gets the storage back when this returns.
     vk_texture_range_gone(r->lo, r->size, NULL);
-    if (r->nchunks) {
-        VmaAllocation sbuf[64], *allocs = r->nchunks <= 64 ? sbuf : malloc(sizeof *allocs * r->nchunks);
-        if (allocs) {
-            uint32_t na = 0;
-            for (uint32_t i = 0; i < r->nchunks; i++)
-                if (r->chunks[i].alloc) allocs[na++] = r->chunks[i].alloc;
-            vk_texture_allocs_gone(allocs, na);
-            if (allocs != sbuf) free(allocs);
-        } else {
-            for (uint32_t i = 0; i < r->nchunks; i++)
-                if (r->chunks[i].alloc) vk_texture_range_gone(0, 0, r->chunks[i].alloc);
-        }
-    }
+    for (uint32_t i = 0; i < r->nchunks; i++)
+        if (r->chunks[i].alloc) vk_texture_range_gone(0, 0, r->chunks[i].alloc);
     // Only an import's GPU storage is guest memory. A shadow or a physical pool's storage is ours: it goes once the
     // submissions issued so far are done, without holding the game (the idle wait cost ~24 ms per finalize while
     // loading a course, live35).
     int guest_storage = r->kind == POOL_IMPORT && r->mem;   // not a shadow, nor a lazy pool never backed
-    int flushed_open = 0;
     if (r->used && guest_storage) {
         vk_upload_flush(1);
         vk_queue_lock();
         vkQueueWaitIdle(c->gfx_queue);
         vk_queue_unlock();
-        vk_mem_collect();
     } else if (r->used && r->kind != POOL_VIRT) {
-        // Non-guest-storage pools retire via vk_completion_add below: flush any open upload batch without blocking
-        // the guest thread on vkWaitForFences, and let the completion thread run vk_mem_collect.
-        flushed_open = vk_upload_flush_if_open();
+        vk_upload_flush(1);
     }
+    vk_mem_collect();
     // A mirrored pool's record and buffers outlive the submission being recorded, whose sync copies and write-backs may
     // name them (the game frees a pool only once the GPU is done with it, but its CPU writes may still be queued).
     // A shadow or physical pool's storage goes once the GPU is done with what was submitted: the game used the pool last
@@ -228,7 +214,6 @@ void vk_pool_fini(pool_t *p) {
     else if (r->used && !guest_storage && r->kind != POOL_VIRT) {
         if (vk_guard_on()) {
             uint64_t part, f = vk_sync_issued_pair(&part);
-            if (flushed_open) f++;
             vk_guard_tie("pool", (uint64_t)(uintptr_t)r->buf, r->lo, r->use, part);
             for (uint32_t i = 0; i < r->nchunks; i++)
                 if (r->chunks[i].alloc)
@@ -236,7 +221,7 @@ void vk_pool_fini(pool_t *p) {
                                  r->chunks[i].use, part);
             mirror_retiring(r), vk_completion_add(f, mirror_retire, r);
         } else {
-            mirror_retiring(r), vk_completion_add(vk_sync_issued() + (uint64_t)flushed_open, mirror_retire, r);
+            mirror_retiring(r), vk_completion_add(vk_sync_issued(), mirror_retire, r);
         }
     }
     else destroy_rec(c, r);
@@ -386,17 +371,15 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
         e = pidx_find(&pool_index, (uintptr_t)addr, size);
         r = e ? e->buf : NULL;
     }
-    int ok = 0, non_ov = 0;
-    if (e) {
-        int idx = (int)(e - pool_index.e);
-        non_ov = (idx == 0 || pool_index.maxhi[idx - 1] <= e->lo) &&
-                 (idx + 1 == pool_index.n || pool_index.e[idx + 1].lo >= e->hi);
-    }
-    if (r && r->kind == POOL_IMPORT && r->buf != VK_NULL_HANDLE && non_ov) {
-        ResolveHit *h = rhit_slot(addr);
-        h->gen = __atomic_load_n(&pool_gen, __ATOMIC_RELAXED);   // stable: changed only under the exclusive lock
-        h->lo = e->lo, h->hi = e->hi, h->buf = r->buf, h->cls = rec_class(r);
-        h->base = r->import_lo, h->end = r->import_hi, h->alloc = NULL, h->pool = r;
+    int ok = 0;
+    if (r && r->kind == POOL_IMPORT && r->buf != VK_NULL_HANDLE) {
+        int i = (int)(e - pool_index.e);
+        if ((i == 0 || pool_index.maxhi[i - 1] <= e->lo) && (i + 1 == pool_index.n || pool_index.e[i + 1].lo >= e->hi)) {
+            ResolveHit *h = rhit_slot(addr);
+            h->gen = __atomic_load_n(&pool_gen, __ATOMIC_RELAXED);   // stable: changed only under the exclusive lock
+            h->lo = e->lo, h->hi = e->hi, h->buf = r->buf, h->cls = rec_class(r);
+            h->base = r->import_lo, h->end = r->import_hi, h->alloc = NULL, h->pool = r;
+        }
     }
     if (r && r->kind == POOL_IMPORT && r->buf) {
         out->cls = rec_class(r);
@@ -419,14 +402,6 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
             out->alloc = k->alloc;
             out->cls = VK_MCLS_DEVICE;
             ok = out->avail >= size;
-            if (ok && !r->used) plat_xchg32(&r->used, 1);
-            if (ok && non_ov && !vk_guard_on()) {
-                uint64_t clo = r->lo + i * ch, chi = clo + chunk_len(r, (uint32_t)i);
-                ResolveHit *h = rhit_slot(addr);
-                h->gen = __atomic_load_n(&pool_gen, __ATOMIC_RELAXED);
-                h->lo = clo, h->hi = chi, h->base = clo, h->end = chi;
-                h->buf = k->buf, h->alloc = k->alloc, h->cls = VK_MCLS_DEVICE, h->pool = NULL;
-            }
         }
     } else if (r && r->kind == POOL_VIRT) {
         uint64_t rel = addr - r->lo, k = rel / NVN_VPOOL_PAGE;
@@ -454,16 +429,6 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
             out->cls = VK_MCLS_DEVICE;
             ok = out->avail >= size;
             if (ok && !ph->used) plat_xchg32(&ph->used, 1);   // read first: the flag is only ever set
-            if (ok && !r->used) plat_xchg32(&r->used, 1);
-            if (ok && non_ov && !vk_guard_on()) {
-                uint64_t run_lo = r->lo + k * NVN_VPOOL_PAGE;
-                uint64_t run_hi = run_lo + (end - r->pt[k].off);
-                uint64_t phys_off = r->pt[k].off - base;
-                ResolveHit *h = rhit_slot(addr);
-                h->gen = __atomic_load_n(&pool_gen, __ATOMIC_RELAXED);
-                h->lo = run_lo, h->hi = run_hi, h->base = run_lo - phys_off, h->end = run_hi;
-                h->buf = ph->chunks[ci].buf, h->alloc = ph->chunks[ci].alloc, h->cls = VK_MCLS_DEVICE, h->pool = NULL;
-            }
         }
     }
     if (ok && !r->used) plat_xchg32(&r->used, 1);

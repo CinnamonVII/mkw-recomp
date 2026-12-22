@@ -16,9 +16,6 @@
 // (vk_mem_merge.c).
 SRange *spend;
 int nspend;
-uint64_t spend_gen;
-static uint64_t spend_bloom[4];
-static int spend_bloom_dirty;
 static int cspend;
 static SRange *snew;                              // touch_lock: GPU writes noted while recording, not in spend yet
 static int nsnew, csnew;
@@ -55,30 +52,16 @@ static void spend_remove(uint64_t lo, uint64_t hi) {   // shadow_lock held
     if (spend[i].mbase) n_mbase--;
     free(spend[i].base);
     if (spend[i].lazy) lazy_free(spend[i].lazy);
-    else merge_base_free(spend[i].mbase, spend[i].hi - spend[i].lo);
+    else free(spend[i].mbase);
     spend[i] = spend[--nspend];
-    spend_gen++;
-    spend_bloom_dirty = 1;
-}
-
-int spend_may_overlap(uint64_t lo, uint64_t hi) {
-    if (!nspend || lo >= hi) return 0;
-    if (spend_bloom_dirty) {
-        memset(spend_bloom, 0, sizeof spend_bloom);
-        for (int i = 0; i < nspend; i++) spend_bloom_add(spend_bloom, spend[i].lo, spend[i].hi);
-        spend_bloom_dirty = 0;
-    }
-    return spend_bloom_any(spend_bloom, lo, hi);
 }
 
 // The recording threads note their writes under touch_lock only: under shadow_lock they waited for the early thread's
 // copies.
 void spend_take_locked(void) {
-    if (nsnew > 0) spend_gen++;
     for (int i = 0; i < nsnew; i++) {
         if (nspend == cspend) vk_mem_grow((void **)&spend, &cspend, sizeof *spend);
         spend[nspend++] = snew[i];
-        if (!spend_bloom_dirty) spend_bloom_add(spend_bloom, snew[i].lo, snew[i].hi);
         if (snew[i].merge) n_want++;
     }
     __atomic_store_n(&nsnew, 0, __ATOMIC_RELEASE);
@@ -107,12 +90,8 @@ void wback_reset(void) {
     nsnew = 0;
     plat_mutex_unlock(&touch_lock);
     nspend = nsdone = 0;
-    spend_gen++;
-    memset(spend_bloom, 0, sizeof spend_bloom);
-    spend_bloom_dirty = 0;
     __atomic_store_n(&sdone_n, 0, __ATOMIC_RELEASE);
     plat_mutex_unlock(&sdone_lock);
-    merge_base_slab_clear();
 }
 
 int vk_mem_gpu_may_write(uint64_t addr, uint64_t size) {
@@ -261,7 +240,7 @@ void vk_gpu_written(uint64_t addr, uint64_t size) {
                 mem_early_wb_check(addr, size, wf);   // MKW_EARLY_READ_DRY: a later writer running meanwhile
                 wb = merge_back(addr, size, r->smap + (addr - r->import_lo), mbase, lazy);
                 if (lazy) lazy_free(lazy);
-                else merge_base_free(mbase, size);
+                else free(mbase);
                 if (watch_hi) watch_event("write-back merged", addr, addr + size, 0, wb);
             } else if ((copied = !read_traps || !mem_trap(addr, size, r->smap + (addr - r->import_lo)))) {
                 mem_thaw(addr, size);
@@ -288,200 +267,4 @@ void vk_gpu_written(uint64_t addr, uint64_t size) {
         plat_mutex_unlock_shared(&pool_lock);
     }
     vk_gpu_written_stamp(addr, size);
-}
-
-typedef struct {
-    uint64_t addr, size, wb, wf;
-    PoolRec *r;
-    uint8_t *base, *mbase;
-    LazyBase *lazy;
-    int valid;
-} WbItem;
-
-static inline uint32_t wb_hash(uint64_t lo, uint64_t hi, uint32_t mask) {
-    return (uint32_t)(((lo ^ hi * 0x9E3779B97F4A7C15ull) * 0xBF58476D1CE4E5B9ull) >> 32) & mask;
-}
-
-static void wb_item_run(void *ctx, int i) {
-    WbItem *it = (WbItem *)ctx + i;
-    PoolRec *r = it->r;
-    uint64_t addr = it->addr, size = it->size, wb = 0;
-    if (it->valid) {
-        if (it->base && it->mbase) free(it->base);   // merged: the write-back reverts nothing
-        else if (it->base) lost_writeback(addr, size, r->smap + (addr - r->import_lo), it->base);
-        int copied = 0;
-        if (it->mbase) {   // merged: the GPU's bytes now, the CPU's stay
-            mem_early_wb_check(addr, size, it->wf);   // MKW_EARLY_READ_DRY: a later writer running meanwhile
-            wb = merge_back(addr, size, r->smap + (addr - r->import_lo), it->mbase, it->lazy);
-            if (it->lazy) lazy_free(it->lazy);
-            else merge_base_free(it->mbase, size);
-            if (watch_hi) watch_event("write-back merged", addr, addr + size, 0, wb);
-        } else if ((copied = !read_traps || !mem_trap(addr, size, r->smap + (addr - r->import_lo)))) {
-            mem_thaw(addr, size);
-            memcpy((void *)(uintptr_t)addr, r->smap + (addr - r->import_lo), size);
-            wb = size;
-            if (watch_hi) watch_event("write-back copied", addr, addr + size, 0, wb);
-        } else if (watch_hi) watch_event("write-back trapped", addr, addr + size, 0, size);
-    }
-    it->wb = wb;
-    if (r) vk_pool_diag_note(r->flags, 2, wb);
-}
-
-static int wb_match_spend(const WbItem *items, int n, const int *htab, uint32_t hmask, int *best_j) {
-    for (int i = 0; i < n; i++) best_j[i] = -1;
-    for (int j = 0; j < nspend; j++) {
-        uint64_t lo = spend[j].lo, hi = spend[j].hi;
-        for (uint32_t k = wb_hash(lo, hi, hmask); htab[k] >= 0; k = (k + 1) & hmask) {
-            int i = htab[k];
-            if (items[i].addr == lo && items[i].addr + items[i].size == hi) {
-                if (best_j[i] < 0 || spend[j].fence < spend[best_j[i]].fence) best_j[i] = j;
-                break;
-            }
-        }
-    }
-    int found = 0;
-    for (int i = 0; i < n; i++) if (best_j[i] >= 0) found++;
-    return found;
-}
-
-static int cmp_int_desc(const void *a, const void *b) {
-    int x = *(const int *)a, y = *(const int *)b;
-    return (x < y) - (x > y);
-}
-
-void vk_gpu_written_batch(const VkGpuRange *ranges, int n) {
-    if (n <= 0) return;
-    if (n == 1) { vk_gpu_written(ranges[0].addr, ranges[0].size); return; }
-    if (!shadow_live) { vk_gpu_written_stamp_batch(ranges, n); return; }
-
-    WbItem item_buf[256];
-    int htab_buf[512], best_buf[256];
-    uint32_t hcap = 16;
-    while (hcap < (uint32_t)(2 * n)) hcap *= 2;
-    uint32_t hmask = hcap - 1;
-    WbItem *items = n <= 256 ? item_buf : malloc((size_t)n * sizeof *items);
-    int *htab = hcap <= 512 ? htab_buf : malloc((size_t)hcap * sizeof *htab);
-    int *best_j = n <= 256 ? best_buf : malloc((size_t)n * sizeof *best_j);
-    if (!items || !htab || !best_j) {
-        if (items != item_buf) free(items);
-        if (htab != htab_buf) free(htab);
-        if (best_j != best_buf) free(best_j);
-        for (int i = 0; i < n; i++) vk_gpu_written(ranges[i].addr, ranges[i].size);
-        return;
-    }
-
-    // Deduplicate check: duplicate (addr, size) pairs fall back to sequential calls for exact spend ordering.
-    memset(htab, 0xff, (size_t)hcap * sizeof *htab);
-    int valid_n = 0, dup = 0;
-    for (int i = 0; i < n; i++) {
-        uint64_t addr = ranges[i].addr, size = ranges[i].size;
-        if (!size) continue;
-        uint32_t k = wb_hash(addr, addr + size, hmask);
-        while (htab[k] >= 0) {
-            int p = htab[k];
-            if (items[p].addr == addr && items[p].size == size) { dup = 1; break; }
-            k = (k + 1) & hmask;
-        }
-        if (dup) break;
-        items[valid_n] = (WbItem){.addr = addr, .size = size};
-        htab[k] = valid_n++;
-    }
-    if (dup) {
-        if (items != item_buf) free(items);
-        if (htab != htab_buf) free(htab);
-        if (best_j != best_buf) free(best_j);
-        for (int i = 0; i < n; i++) vk_gpu_written(ranges[i].addr, ranges[i].size);
-        return;
-    }
-
-    if (valid_n) {
-        // Phase 1: ONE shared pool_lock + ONE exclusive shadow_lock to resolve pools and pop merge/lost bases.
-        plat_mutex_lock_shared(&pool_lock);
-        uint64_t wbytes = 0;
-        int any_valid = 0;
-        for (int i = 0; i < valid_n; i++) {
-            uint64_t addr = items[i].addr, size = items[i].size;
-            const pidx_ent *e = pidx_find(&pool_index, addr, size);
-            PoolRec *r = e ? e->buf : NULL;
-            items[i].r = r;
-            if (r && r->smap && addr >= r->import_lo && addr + size <= r->import_hi) {
-                items[i].valid = 1;
-                any_valid = 1;
-                wbytes += size;
-                shadow_inval(r, addr, addr + size);
-            }
-        }
-        if (any_valid && (lost_on > 1 || __atomic_load_n(&n_mbase, __ATOMIC_ACQUIRE))) {
-            plat_mutex_lock(&shadow_lock);
-            spend_take();
-            if (wb_match_spend(items, valid_n, htab, hmask, best_j)) {
-                for (int i = 0; i < valid_n; i++) {
-                    int j = best_j[i];
-                    if (j < 0 || !items[i].valid) continue;
-                    items[i].base = spend[j].base;
-                    items[i].mbase = spend[j].mbase;
-                    items[i].lazy = spend[j].lazy;
-                    items[i].wf = spend[j].fence;
-                    spend[j].base = spend[j].mbase = NULL;
-                    spend[j].lazy = NULL;
-                    if (items[i].mbase) n_mbase--;
-                }
-            }
-            plat_mutex_unlock(&shadow_lock);
-        }
-
-        // Phase 2: Run write-backs / merges with NO shadow_lock, in parallel when large enough.
-        if (valid_n >= 2 && wbytes >= (128u << 10)) vk_wb_par(valid_n, wb_item_run, items);
-        else
-            for (int i = 0; i < valid_n; i++) wb_item_run(items, i);
-
-        // Phase 3: ONE shadow_lock trylock (or ONE sdone_lock batch) to retire all pending entries.
-        int defer = RT_KNOB_ON(wb_defer);
-        if (defer && !plat_mutex_trylock(&shadow_lock)) {
-            plat_mutex_lock(&sdone_lock);
-            for (int i = 0; i < valid_n; i++) {
-                if (nsdone == csdone) vk_mem_grow((void **)&sdone, &csdone, sizeof *sdone);
-                sdone[nsdone++] = (SDone){items[i].addr, items[i].addr + items[i].size, items[i].wb};
-            }
-            __atomic_store_n(&sdone_n, nsdone, __ATOMIC_RELEASE);
-            plat_mutex_unlock(&sdone_lock);
-        } else {
-            if (!defer) plat_mutex_lock(&shadow_lock);
-            sdone_drain();
-            int removed = 0;
-            if (wb_match_spend(items, valid_n, htab, hmask, best_j)) {
-                int ridx_buf[256];
-                int *ridx = valid_n <= 256 ? ridx_buf : malloc((size_t)valid_n * sizeof *ridx);
-                if (ridx) {
-                    int nr = 0;
-                    for (int i = 0; i < valid_n; i++)
-                        if (best_j[i] >= 0) ridx[nr++] = best_j[i];
-                    if (nr > 1) qsort(ridx, (size_t)nr, sizeof *ridx, cmp_int_desc);
-                    for (int k = 0; k < nr; k++) {
-                        int j = ridx[k];
-                        if (spend[j].mbase) n_mbase--;
-                        free(spend[j].base);
-                        if (spend[j].lazy) lazy_free(spend[j].lazy);
-                        else merge_base_free(spend[j].mbase, spend[j].hi - spend[j].lo);
-                        spend[j] = spend[--nspend];
-                    }
-                    if (nr) { spend_gen++; spend_bloom_dirty = 1; }
-                    if (ridx != ridx_buf) free(ridx);
-                    removed = 1;
-                }
-            }
-            if (!removed)
-                for (int i = 0; i < valid_n; i++) spend_remove(items[i].addr, items[i].addr + items[i].size);
-            for (int i = 0; i < valid_n; i++) s_wb_bytes += items[i].wb;
-            plat_mutex_unlock(&shadow_lock);
-        }
-        plat_mutex_unlock_shared(&pool_lock);
-    }
-
-    // Phase 4: ONE batched page-generation stamp update.
-    vk_gpu_written_stamp_batch(ranges, n);
-
-    if (items != item_buf) free(items);
-    if (htab != htab_buf) free(htab);
-    if (best_j != best_buf) free(best_j);
 }

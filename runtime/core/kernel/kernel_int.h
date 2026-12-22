@@ -67,8 +67,6 @@ struct RtThread {
     uint64_t waddr, wkey;
     uint32_t wtag, wres;
     uint64_t wseq;             // registration order: equal priority wakes first come first
-    void *wsync[64];           // WaitSynchronization targets (Event* or RtThread*): wake_sync_waiters matches them
-    int nwsync;
     RtThread *next;            // wait list
     RtThread *all;             // every thread
     // virtual core
@@ -155,7 +153,7 @@ typedef struct { PlatMutex *m; RtThread **list; } AddrQueue;   // the lock and w
 AddrQueue addr_queue(uint64_t addr);   // kernel.c
 uint32_t addr_block(RtThread *t, AddrQueue q, int64_t ns);   // kernel.c, enters holding q.m, returns unlocked
 void wake(RtThread *t, uint32_t res);   // kernel.c
-void wake_sync_waiters(void *obj);   // kernel.c
+void wake_sync_waiters(void);   // kernel.c
 uint32_t block_inner(RtThread *t, int kind, int64_t ns);   // kernel.c
 void lock_handoff(uint64_t addr);   // kernel.c
 void lock_acquire_for(RtThread *t, uint64_t addr, uint32_t tag);   // kernel.c

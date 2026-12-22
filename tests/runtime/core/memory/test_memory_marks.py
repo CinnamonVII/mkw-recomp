@@ -217,16 +217,3 @@ def test_marks_table_reader(tmp_path: Path) -> None:
     exe = srccut.build(tmp_path, MARKS, {"marks.inc": cut}, "marks", ("-std=gnu11", "-Wall", "-Werror"))
     out = srccut.run(exe)
     assert out.returncode == 0 and out.stdout.strip().endswith("ok"), out.stdout + out.stderr
-
-
-def test_host_writers_call_mem_mark() -> None:
-    mem = (ROOT / "runtime/core/memory/memory.c").read_text(encoding="utf-8")
-    romfs = (ROOT / "runtime/sdk/fs/romfs.c").read_text(encoding="utf-8")
-    zstd = (ROOT / "runtime/sdk/ov/ov_zstd.c").read_text(encoding="utf-8")
-    classic = (ROOT / "runtime/core/hacks/classic.c").read_text(encoding="utf-8")
-    codec = (ROOT / "runtime/sdk/ov/ov_codec.c").read_text(encoding="utf-8")
-    assert "mem_mark(a, n);" in mem
-    assert "mem_mark((uintptr_t)buffer, n);" in romfs
-    assert "mem_mark(dst, r);" in zstd and "mem_mark(a, 4)" in zstd and "mem_mark(a, 8)" in zstd
-    assert "mem_mark(hit[h].at, span);" in classic
-    assert "mem_mark((uint64_t)(uintptr_t)o, 0x20);" in codec

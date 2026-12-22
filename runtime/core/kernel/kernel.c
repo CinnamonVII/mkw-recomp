@@ -102,15 +102,10 @@ void wake_in(RtThread **list, RtThread *t, uint32_t res) {
 
 void wake(RtThread *t, uint32_t res) { wake_in(&g_wait, t, res); }
 
-void wake_sync_waiters(void *obj) {
+void wake_sync_waiters(void) {
     for (RtThread *w = g_wait; w;) {
         RtThread *n = w->next;
-        if (w->wkind == W_SYNC) {
-            int match = !obj;
-            for (int i = 0; !match && i < w->nwsync; i++)
-                if (w->wsync[i] == obj) match = 1;
-            if (match) wake(w, (uint32_t)-1);
-        }
+        if (w->wkind == W_SYNC) wake(w, (uint32_t)-1);
         w = n;
     }
 }
@@ -325,7 +320,7 @@ static void thread_finish(RtThread *t) {
     if (t->hthr) plat_intr_free(t->hthr);   // no waiter interrupts a thread without a core
     t->hthr = NULL;
     t->exited = 1;
-    wake_sync_waiters(t);
+    wake_sync_waiters();
     if (t->closed) thr_free(t);
     unlock();
 }
@@ -493,7 +488,7 @@ void kern_event_signal(uint32_t hw) {
     Event *e = h_peek(hw, O_EVENT_W);
     if (!e) rt_fatal("kern_event_signal: %#x is not a writable event handle", hw);
     e->signaled = 1;
-    wake_sync_waiters(e);
+    wake_sync_waiters();
     unlock();
 }
 

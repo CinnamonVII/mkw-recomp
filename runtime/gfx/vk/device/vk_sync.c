@@ -83,10 +83,8 @@ static uint64_t issued_part;      // the part value of issued's last part (MKW_G
 static uint64_t queued;           // newest value with a part on the GPU queue (MKW_EARLY_READ: what may be running)
 static uint64_t reserved;         // asynchronous replay: newest value handed out before its submission (>= issued)
 static int stop;
-static Pending *queue;            // pre-release side effects in the order they were added
+static Pending *queue;            // side effects in the order they were added
 static int qhead, qn, qcap;
-static Pending *post_queue;       // post-release callbacks (resource recycling), run after waiters wake
-static int pqhead, pqn, pqcap;
 
 // MKW_SUBMIT_THREAD (default 1; "ab" in the B blocks only): a part's vkQueueSubmit2 (vk_sync_split_with) is not made
 // on the replay thread, the race frame's critical path, but by the thread "vk submit": in the race ~1,700 parts every
@@ -274,8 +272,7 @@ static void completion_main(void *arg) {
     const uint64_t hang = hang_ns(c);
     plat_mutex_lock(&st_lock);
     for (;;) {
-        while (!stop && done == issued && !(qn && queue[qhead].fence <= done) &&
-               !(pqn && post_queue[pqhead].fence <= done))
+        while (!stop && done == issued && !(qn && queue[qhead].fence <= done))
             plat_cond_wait(&cv_work, &st_lock);
         if (stop) break;
         uint64_t reached = done;
@@ -348,7 +345,6 @@ static void completion_main(void *arg) {
             __atomic_store_n(&comp_cb_since, 0, __ATOMIC_RELAXED);
             plat_mutex_lock(&st_lock);
         }
-        int did_work = 0;
         if (reached > done) {
             // Waiters are released first: freeing what the completed work used is not a side effect the guest sees,
             // and the game's main thread waits on these fences (nvnSyncWait 40% of it in the cup movie, live33).
@@ -358,28 +354,6 @@ static void completion_main(void *arg) {
             plat_mutex_unlock(&st_lock);
             vk_tl_reached(was, reached, 1);
             if (vk_tl_on() > 0) cb_log(reached - was);
-            did_work = 1;
-            plat_mutex_lock(&st_lock);
-        }
-        while (pqn && post_queue[pqhead].fence <= done) {
-            Pending p = post_queue[pqhead++];
-            pqn--;
-            plat_mutex_unlock(&st_lock);
-            __atomic_store_n(&comp_cb_fn, p.fn, __ATOMIC_RELAXED);
-            __atomic_store_n(&comp_cb_since, (int64_t)kern_now_ns(), __ATOMIC_RELAXED);
-            if (vk_tl_on() > 0) {
-                uint64_t t0 = kern_now_ns();
-                p.fn(p.arg);
-                cb_note(p.fn, kern_now_ns() - t0);
-            } else {
-                p.fn(p.arg);
-            }
-            __atomic_store_n(&comp_cb_since, 0, __ATOMIC_RELAXED);
-            did_work = 1;
-            plat_mutex_lock(&st_lock);
-        }
-        if (did_work) {
-            plat_mutex_unlock(&st_lock);
             vk_mem_collect();
             plat_mutex_lock(&st_lock);
         }
@@ -430,13 +404,7 @@ void vk_sync_start(void) {
 // The index of a command buffer the GPU no longer uses, claimed for value `fence`. Called with sub_lock held; may move
 // slots[].
 static int claim_slot(VkCtx *c, uint64_t fence) {
-    // Check the completion thread's cached fence first to skip vkGetSemaphoreCounterValue when a slot is already free.
-    uint64_t gpu = vk_sync_fence_done();
-    for (int i = 0; i < nslots; i++)
-        if (slots[i].fence <= gpu) {
-            slots[i].fence = fence;
-            return i;
-        }
+    uint64_t gpu = 0;
     vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu);
     for (int i = 0; i < nslots; i++)
         if (slots[i].fence <= gpu) {
@@ -642,11 +610,9 @@ VkCommandBuffer vk_sync_split_with(const VkCommandBuffer *extra, int nextra) {
     }
     vkEndCommandBuffer(cb);
     if (ss) q1 = kern_now_ns(), ss_ns[SS_SPLIT_END] += q1 - q0, q0 = q1;
-    if (vk_sparse_has_pending()) {
-        vk_queue_lock();
-        vk_sparse_order(cur_fence, 2);   // its sparse binds first: the uploads may copy into the levels they bind
-        vk_queue_unlock();
-    }
+    vk_queue_lock();
+    vk_sparse_order(cur_fence, 2);   // its sparse binds first: the uploads may copy into the levels they bind
+    vk_queue_unlock();
     vk_upload_flush(0);   // the uploads this part asked for precede it in queue order
     simtrace("su", cur_fence, 0, 0);   // MKW_SIMTRACE: uploads flushed
     VkCommandBuffer pro = prologue(c, cur_fence);
@@ -760,11 +726,9 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     if (ss) q1 = kern_now_ns(), ss_ns[SS_RECORD] += q1 - q0, q0 = q1, ss_ns[SS_RECORD_CPU] += thread_cpu_ns() - c0;
     // After the recording: the uploads it asked for (and every earlier one) precede it in queue order, behind the
     // sparse binds it made (the uploads may copy into the levels they bind).
-    if (vk_sparse_has_pending()) {
-        vk_queue_lock();
-        vk_sparse_order(fence, 2);
-        vk_queue_unlock();
-    }
+    vk_queue_lock();
+    vk_sparse_order(fence, 2);
+    vk_queue_unlock();
     vk_upload_flush(0);
     if (ss) q1 = kern_now_ns(), ss_ns[SS_UPLOAD] += q1 - q0, q0 = q1;
     VkCommandBuffer pro = prologue(c, fence);
@@ -828,42 +792,34 @@ static _Thread_local VkCompletionList *defer_to;
 
 void vk_completion_defer(VkCompletionList *l) { defer_to = l; }
 
-static void pending_push(Pending **q, int *head, int *n, int *cap, uint64_t fence, void (*fn)(void *), void *arg) {
-    if (*head + *n == *cap) {
-        if (*head) {
-            memmove(*q, *q + *head, sizeof **q * (size_t)*n);
-            *head = 0;
-        } else {
-            int ncap = *cap ? *cap * 2 : 256;
-            Pending *nq = realloc(*q, sizeof *nq * (size_t)ncap);
-            if (!nq) rt_fatal("vk: out of memory (completion queue)");
-            *q = nq, *cap = ncap;
-        }
-    }
-    (*q)[*head + (*n)++] = (Pending){fence, fn, arg};
-}
-
-static void completion_add_impl(uint64_t fence, void (*fn)(void *), void *arg, int post) {
+void vk_completion_add(uint64_t fence, void (*fn)(void *), void *arg) {
     if (defer_to) {
         VkCompletionList *l = defer_to;
         if (l->n == l->cap) {
             l->cap = l->cap ? l->cap * 2 : 64;
             if (!(l->e = realloc(l->e, sizeof *l->e * (size_t)l->cap))) rt_fatal("vk: out of memory (completion list)");
         }
-        l->e[l->n++] = (VkCompletionEnt){fence, fn, arg, (uint8_t)post};
+        l->e[l->n++] = (VkCompletionEnt){fence, fn, arg};
         return;
     }
     plat_mutex_lock(&st_lock);
-    if (post) pending_push(&post_queue, &pqhead, &pqn, &pqcap, fence, fn, arg);
-    else pending_push(&queue, &qhead, &qn, &qcap, fence, fn, arg);
+    if (qhead + qn == qcap) {
+        if (qhead) {
+            memmove(queue, queue + qhead, sizeof *queue * (size_t)qn);
+            qhead = 0;
+        } else {
+            int cap = qcap ? qcap * 2 : 256;
+            Pending *q = realloc(queue, sizeof *q * (size_t)cap);
+            if (!q) rt_fatal("vk: out of memory (completion queue)");
+            queue = q, qcap = cap;
+        }
+    }
+    queue[qhead + qn++] = (Pending){fence, fn, arg};
     // The completion thread sleeps only while nothing is issued beyond done: a callback for a later value (the replay's,
     // for the submission it records: counter reports, freed resources) becomes due through the submit, which wakes it.
     if (fence <= done) plat_cond_broadcast(&cv_work);
     plat_mutex_unlock(&st_lock);
 }
-
-void vk_completion_add(uint64_t fence, void (*fn)(void *), void *arg) { completion_add_impl(fence, fn, arg, 0); }
-void vk_completion_add_post(uint64_t fence, void (*fn)(void *), void *arg) { completion_add_impl(fence, fn, arg, 1); }
 
 static int fence_wait_impl(uint64_t value, uint64_t timeout_ns);
 
@@ -1002,15 +958,7 @@ void vk_sync_shutdown(void) {
         plat_thread_join(completion_thread);
         completion_thread = NULL;
         plat_mutex_lock(&st_lock);
-        while (pqn && post_queue[pqhead].fence <= done) {
-            Pending p = post_queue[pqhead++];
-            pqn--;
-            plat_mutex_unlock(&st_lock);
-            p.fn(p.arg);
-            plat_mutex_lock(&st_lock);
-        }
-        qhead = qn = 0;     // callbacks of values never submitted
-        pqhead = pqn = 0;
+        qhead = qn = 0;   // callbacks of values never submitted
         plat_mutex_unlock(&st_lock);
         plat_mutex_lock(&sub_lock);
         VkCtx *c = vk_ctx();
