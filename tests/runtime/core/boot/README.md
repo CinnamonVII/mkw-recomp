@@ -9,7 +9,6 @@ Tests of [`runtime/core/boot/`](../../../../runtime/core/boot/), mirrored from t
 | `test_boot.py` | The boot of runtime/core/boot/boot.c, cut from the real source with everything it starts scripted (each call printed): |
 | `test_fpcam.py` | The first-person race camera (runtime/core/boot/fpcam.c, MKW_FPCAM, #1133): the view packet made from the kart's frame, cut from the real source, and the fpcam sites of the three patch tables against version.c, without a game. |
 | `test_fps_auto.py` | MKW_FPS=auto's controller (runtime/core/boot/fps_auto.c), built whole with its struct from host.h and fed model frame series (measured time, real period, game time per frame): |
-| `test_frame_jit.py` | MKW_LOW_LATENCY (runtime/core/boot/frame_jit.c) yields to driver-level low-latency pacing (AMD Anti-Lag 2 or NVIDIA Reflex): while either driver governor is active, frame_jit_start returns 0 and frame_jit_slack clears pending samples without polluting work[] or lates; once both are inactive, normal budget calculation resumes. |
 | `test_game.py` | The frame rate and game clock of runtime/core/boot/game.c, cut from the real source and built with stubs for the game, the settings and the race state: |
 | `test_gamelib_game_dir.c` | The program `test_gamelib_game_dir.py` builds |
 | `test_gamelib_game_dir.py` | Installation selection survives launcher restarts and isolates settings and prepared-library discovery. |

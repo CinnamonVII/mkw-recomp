@@ -47,7 +47,6 @@ extern "C" {
 #endif
 
 void vk_al_init(void);          // after the device (vk_ctx()->has_anti_lag says whether it was made with the extension)
-int vk_al_active(void);         // 1 while AMD Anti-Lag 2 is actively governing frames
 int vk_al_menu_state(void);     // the menu's note under MKW_ANTILAG: 0 none, 2 not available on this PC
 void vk_al_frame_start(uint64_t id);   // game thread, before the frame update: the input stage (the driver may wait)
 void vk_al_present(uint64_t id);       // present thread, right before the vkQueuePresentKHR of the game's frame id

@@ -7,8 +7,6 @@ a scripted pool index, clock and memory_spill.c:
   zero-copy mapping uses its pages.
 - MKW_MEM_SPILL_MIB_S paces the steps (#1047: 40-120 MiB at once held the locks through the race's first frames, a
   58-108 ms frame): at 32 MiB/s a 2 MiB step is followed by ~62 ms; 0 spills at once.
-- a step previously faulted/thawed back in backs off exponentially (60s for 1 strike, 120s for 2 strikes with default
-  age_ms=10s) and spills again once the backoff expires.
 
 Usage: uv run pytest tests/runtime/gfx/vk/mem/test_vk_mem_spill.py
 """
@@ -61,12 +59,6 @@ static void plat_sleep_ms(uint32_t ms) {
 }
 static uint64_t zc_lo = 1, zc_hi = 0;
 static int zc_in_use(uint64_t lo, uint64_t hi) { return lo < zc_hi && hi > zc_lo; }
-static uint32_t filled_ts, filled_strikes;
-static uint32_t mem_spill_filled_info(uint64_t lo, uint64_t hi, uint32_t *strikes) {
-    (void)lo, (void)hi;
-    if (strikes) *strikes = filled_strikes;
-    return filled_ts;
-}
 static uint64_t mem_spill(uint64_t lo, uint64_t hi) {
     printf("spill %#llx+%#llx at %llu ms\n", (unsigned long long)lo, (unsigned long long)(hi - lo),
            (unsigned long long)(clock_ns / 1000000));
@@ -84,21 +76,6 @@ static void rt_fatal(const char *f, ...) { printf("fatal %s\n", f); exit(3); }
 static PoolRec rec[4];
 int main(int argc, char **argv) {
     knob[0] = "1000", knob[1] = "10000", knob[2] = argv[1], knob[3] = argv[2];
-    if (argc > 3 && !strcmp(argv[3], "backoff")) {
-        rec[0] = (PoolRec){POOL_IMPORT, 1, NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS, (const pool_t *)0xa, 0x10000000, 5 * MIB, 1000};
-        pool_index.e[pool_index.n++] = (pidx_ent){rec[0].key, &rec[0], rec[0].lo, rec[0].lo + rec[0].size};
-        spill_age_ms = 10000;
-        clock_ns = 100000ull * 1000000;
-        filled_ts = 60000; filled_strikes = 1;   // 40s elapsed < 60s backoff
-        printf("b1_skip=%llu\n", (unsigned long long)spill_step((const pool_t *)0xa, 0x10000000, 0x10200000));
-        clock_ns = 120000ull * 1000000;          // 60s elapsed >= 60s backoff
-        printf("b1_run=%llu\n", (unsigned long long)spill_step((const pool_t *)0xa, 0x10000000, 0x10200000));
-        filled_ts = 60000; filled_strikes = 2;   // 60s elapsed < 120s backoff
-        printf("b2_skip=%llu\n", (unsigned long long)spill_step((const pool_t *)0xa, 0x10000000, 0x10200000));
-        clock_ns = 180000ull * 1000000;          // 120s elapsed >= 120s backoff
-        printf("b2_run=%llu\n", (unsigned long long)spill_step((const pool_t *)0xa, 0x10000000, 0x10200000));
-        return 0;
-    }
     if (argc > 3) zc_lo = 0x10200000, zc_hi = 0x10300000;   // a zero-copy mapping over the second step
     clock_ns = 20000ull * 1000000;
     // a: 5 MiB, old, no CPU access; b: CPU accessible; c: too young; d: not lazy
@@ -147,14 +124,3 @@ def test_unpaced_any_pool_and_zero_copy(exe: Path) -> None:
         "replaced 0",
     ]
     assert "spill 0x10200000+0x200000 at 21000 ms" not in run(exe, "0", "0", "zc")
-
-
-def test_exponential_backoff_after_fill(exe: Path) -> None:
-    assert run(exe, "0", "0", "backoff") == [
-        "b1_skip=0",
-        "spill 0x10000000+0x200000 at 120000 ms",
-        "b1_run=2097152",
-        "b2_skip=0",
-        "spill 0x10000000+0x200000 at 180000 ms",
-        "b2_run=2097152",
-    ]

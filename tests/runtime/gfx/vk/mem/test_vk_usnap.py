@@ -34,10 +34,6 @@ HARNESS = r"""
 typedef struct { int32_t stage, index; uint64_t addr, size; } p_bind_buf;
 typedef struct { void *mem; uint64_t size; uint32_t flags; } pool_t;
 static const char *cfg_get(const char *k) { return getenv(k); }
-static int vk_mem_zc_active(void) {
-    const char *e = getenv("FAKE_ZC");
-    return e && atoi(e) != 0;
-}
 static int rt_knob(const char *name, const char *def) {
     char k[64];
     snprintf(k, sizeof k, "MKW_%s", name);
@@ -96,9 +92,7 @@ BUFFERS = [(CACHED, 8 * K), (RING + 0x1000, 32 * K), (CACHED + 0x1000, 32 * K), 
 @pytest.mark.parametrize(
     ("env", "says"),
     [
-        ({}, "00000 0"),  # off by default when zero-copy is inactive
-        ({"FAKE_ZC": "1"}, "11001 128"),  # auto 128 KiB when zero-copy pools are active
-        ({"FAKE_ZC": "1", "MKW_USNAP_SSBO": "0"}, "00000 0"),  # explicit 0 still disables
+        ({}, "00000 0"),  # off by default
         ({"MKW_USNAP_SSBO": "64"}, "11000 64"),  # 9fbe69fc, #982: small always, larger in the ring only
         ({"MKW_USNAP_SSBO": "64", "MKW_USNAP_SSBO_ANY": "1"}, "11110 64"),
         ({"MKW_USNAP_SSBO": "64", "MKW_USNAP_EXT": "0"}, "10000 64"),
@@ -108,7 +102,7 @@ BUFFERS = [(CACHED, 8 * K), (RING + 0x1000, 32 * K), (CACHED + 0x1000, 32 * K), 
 def test_the_storage_buffers_in_the_snapshot(
     exe: Path, monkeypatch: pytest.MonkeyPatch, env: dict[str, str], says: str
 ) -> None:
-    for k in ("FAKE_ZC", "MKW_USNAP_SSBO", "MKW_USNAP_SSBO_ANY", "MKW_USNAP_EXT"):
+    for k in ("MKW_USNAP_SSBO", "MKW_USNAP_SSBO_ANY", "MKW_USNAP_EXT"):
         monkeypatch.delenv(k, raising=False)
     for k, v in env.items():
         monkeypatch.setenv(k, v)

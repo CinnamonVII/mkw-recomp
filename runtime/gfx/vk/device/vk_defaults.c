@@ -48,16 +48,6 @@ uint32_t vk_default_tex_pool_blocks(int discrete, uint64_t vram_mib) {
     return (uint32_t)(blocks > 8 ? 8 : blocks);
 }
 
-// On-demand texture pool block size for integrated GPUs with >= 3 GiB device-local heap (Steam Deck, Z1 Extreme):
-// minBlockCount = 0 reserves zero memory up front, while keeping textures out of VMA's default pools where heap1
-// pressure triggered dedicated per-image vkAllocateMemory stalls (64 slow calls / 3,184 ms and 1,541 free ranges on
-// Steam Deck 0.1.26) and allowing vk_mem_prio to demote cold texture blocks to 0.2. 128 MiB beats 64 MiB on Steam Deck:
-// 64 MiB forced 32-78 MiB allocations into dedicated vkAllocateMemory calls (32 -> 138 slow calls, 352 MiB spilled to
-// non-device-local type 2 in play3).
-uint64_t vk_default_tex_pool_ondemand_mib(int discrete, uint64_t vram_mib) {
-    return !discrete && vram_mib >= 3072 ? 128 : 0;
-}
-
 // The blocks the texture pool makes at start: those asked, at most what the heap's budget still holds of 256 MiB
 // blocks. A discrete GPU's render target reserve is taken before them, and at 1440 lines on a 3.5 GB card (budget 2516
 // MiB) the default 7 did not fit beside its 576 MiB: VMA made blocks for 289 ms, failed, and there was no pool at all,
@@ -87,13 +77,6 @@ uint64_t vk_default_rt_reserve_mib(uint64_t heap_mib) {
 // (h-sim-allrt-a). An integrated GPU keeps 32 MiB: its reserve is a sixteenth of the heap, and rounded up to 64 MiB
 // the 660M's 1536 cap would take 128 MiB, which pushed textures into heap0 there (r1536, 29/11/2026).
 uint64_t vk_default_rt_block_mib(int discrete) { return discrete ? 64 : 32; }
-
-// Integrated GPUs with >= 3 GiB device-local heap (Steam Deck 4608 MiB, Z1 Extreme 4437 MiB) hold 36-54 MiB shadow
-// maps in 64 MiB reserve blocks instead of falling back to synchronous dedicated allocations on vk replay; smaller
-// iGPUs (660M at 1536-2730 MiB) keep 32 MiB.
-uint64_t vk_default_rt_block_mib_for(int discrete, uint64_t heap_mib) {
-    return discrete || heap_mib >= 3072 ? 64 : 32;
-}
 
 // The room a discrete GPU's texture pool leaves free at start for the reserve, the size of the targets a race at that
 // resolution holds; the reserve's blocks grow into it as targets ask, and past it. Taken later it found a small card full: the texture

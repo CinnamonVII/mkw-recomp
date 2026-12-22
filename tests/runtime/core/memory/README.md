@@ -8,4 +8,3 @@ Tests of [`runtime/core/memory/`](../../../../runtime/core/memory/), mirrored fr
 |---|---|
 | `test_memory_lazy_fault.py` | Check Windows' lazy commit hook on every page state. |
 | `test_memory_marks.py` | Page marks (MKW_PAGE_MARKS, runtime/core/memory/memory_marks.c) without the game: every store the lifter makes marks each 4 KiB page it changes, and the table's reader gives back exactly the marked pages. |
-| `test_memory_spill.py` | Fill backoff tracking in runtime/core/memory/memory_spill.c (mem_spill_fill_locked, mem_spill_filled_info), cut from the real source with a scripted clock and stand-in page helpers: |

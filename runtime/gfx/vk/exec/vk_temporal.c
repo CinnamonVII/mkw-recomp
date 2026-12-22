@@ -565,8 +565,6 @@ typedef struct {
     const VkTexImage *tex;   // valid only under the texture lock in the frame it was seen
 } Img;
 
-#define TMP_IDLE_FRAMES 120u   // ~2-4 s without SMAA blend / upscale: let MKW_REPLAY_PAR run in parallel again
-
 static PlatMutex tlock = PLAT_MUTEX_INIT;   // the camera capture: MKW_REPLAY_PAR records draws on several threads
 static struct {
     int engine;                  // this frame's engine (read at the present before it)
@@ -588,7 +586,6 @@ static struct {
     Img pre;                     // the tonemapped scene before SMAA (the SMAA blend's tex slot 0)
     VkImage smaa_out;            // the SMAA blend's target: what the game's upscale dispatch reads
     uint64_t upscale_frame;      // the last frame with the game's upscale dispatch
-    uint64_t active_frame;       // last frame that saw SMAA blend / upscale (atomic: read by vk_tmp_in_order)
     uint32_t up_w, up_h;         // its whole output image (all the split-screen views' quadrants)
     int done;                    // the upscaler ran this frame
     uint64_t frame;              // the game frame being recorded (presents so far)
@@ -676,8 +673,6 @@ static void read_cfg(void) {
     int fsr = asked == VK_TMP_FSR3 || asked == VK_TMP_FSR4;   // AMD's library is loaded only for them
     T.engine = engine_in_use(asked, N.dlss, fsr && vk_tmp_ffx_load(),
                              asked == VK_TMP_FSR4 && !T.fsr4_failed && vk_tmp_fsr4_load(NULL));
-    if (T.engine != VK_TMP_OFF)
-        __atomic_store_n(&T.active_frame, __atomic_load_n(&T.frame, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     // the camera block from each submission's own copy (vk_usnap_peek): a host copy of every uniform snapshot, off in
     // main, so only once an engine runs (it stays on after)
     if (T.engine != VK_TMP_OFF) vk_usnap_host_wanted = 1;
@@ -716,12 +711,7 @@ static float halton(uint32_t i, uint32_t b) {
     return r;
 }
 
-int vk_tmp_in_order(void) {
-    if (__atomic_load_n(&T.engine, __ATOMIC_RELAXED) == VK_TMP_OFF) return 0;
-    uint64_t f = __atomic_load_n(&T.frame, __ATOMIC_RELAXED);
-    uint64_t a = __atomic_load_n(&T.active_frame, __ATOMIC_RELAXED);
-    return f >= a ? f - a <= TMP_IDLE_FRAMES : 1;
-}
+int vk_tmp_in_order(void) { return __atomic_load_n(&T.engine, __ATOMIC_RELAXED) != VK_TMP_OFF; }
 
 void vk_tmp_viewport(const VkExec *ex, VkViewport *v) {
     (void)ex;
@@ -838,12 +828,6 @@ int vk_tmp_draw(VkExec *ex, const GfxShader *vs, const GfxShader *fs) {
     int smaa = smaa_pass(fs);
     if (smaa) trace_hash("fs-smaa", prog_key(fs), ex);
     if (smaa != 3) return 1;
-    // Wake the serial path for the next frame before touching T.pre / T.smaa_out from parallel chunk threads.
-    if (T.engine != VK_TMP_OFF) {
-        int was_in_order = vk_tmp_in_order();
-        __atomic_store_n(&T.active_frame, __atomic_load_n(&T.frame, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
-        if (!was_in_order) return 1;
-    }
     if (seg_cap) seg_bad(SEGB_TEMPORAL);   // MKW_SEG: the blend may record the upscaler
     // The SMAA blend: its tex slot 0 is the tonemapped scene. With the screen at the scene's size (native) it writes
     // the screen target, and the upscaler takes its place; else the upscale dispatch comes after it.
@@ -941,7 +925,6 @@ int vk_tmp_dispatch(VkExec *ex, const GfxShader *cs) {
         }
     }
     T.upscale_frame = T.frame, T.up_w = out.w, T.up_h = out.h;
-    __atomic_store_n(&T.active_frame, __atomic_load_n(&T.frame, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     // a 3-4 player view: per view with an engine that keeps a history per view (splits_views), else the game's upscale
     Img quarter = out;
     int split = split_views < 4 && split_target(&in, &quarter);
@@ -1611,7 +1594,6 @@ static int hdr_scene(void) {
 
 // The upscaler in the place of the game's upscale (dispatch) or of its SMAA blend into the screen target (draw).
 static int run_upscaler(VkExec *ex, const Img *color, const Img *out, unsigned view, int via_draw) {
-    __atomic_store_n(&T.active_frame, __atomic_load_n(&T.frame, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     if (!T.depth.image || T.depth.w != color->w || T.depth.h != color->h) {
         static int told;
         if (told++ < 4)
@@ -1953,7 +1935,7 @@ void vk_tmp_present(uint64_t frame) {
     if (!T.done) T.jdepth = VK_NULL_HANDLE;   // no upscale this frame: nothing to jitter for
     T.done = 0;
     split_views = 0;
-    __atomic_store_n(&T.frame, frame + 1, __ATOMIC_RELAXED);
+    T.frame = frame + 1;
 }
 
 void vk_tmp_device_init(void) {

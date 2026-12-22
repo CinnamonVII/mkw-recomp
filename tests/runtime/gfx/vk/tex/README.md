@@ -19,6 +19,5 @@ Tests of [`runtime/gfx/vk/tex/`](../../../../../runtime/gfx/vk/tex/), mirrored f
 | `test_vk_tex_texel.py` | ReadTexels, WriteTexels and the decoded ASTC images of runtime/gfx/vk/tex/vk_tex_texel.c, cut from the real source with the texture table, the storage's texel walk and the upload batch scripted (each copy printed): |
 | `test_vk_tex_twin.py` | The depth twin's texels (runtime/gfx/vk/tex/vk_tex_twin.c tex_twin_copy), cut from the source with the upload batch stood in: |
 | `test_vk_tex_upload.py` | The texture upload decisions of runtime/gfx/vk/tex/vk_tex_upload.c that need no GPU, cut from the real source with guest memory and its write watch scripted: |
-| `test_vk_tex_wb.py` | Lockless owned-texture envelope and dirty count in runtime/gfx/vk/tex/vk_tex_wb.c (vk_texture_cpu_stale), runtime/gfx/vk/tex/vk_tex_evict.c (own_add, own_remove), and runtime/gfx/vk/tex/vk_tex_internal.h (tex_set_gpu_dirty): |
 | `test_vk_texpre.py` | The write-back cache's file names and size cap of runtime/gfx/vk/tex/vk_texpre.c (raw_name, cap_bytes), cut from the real source: |
 | `test_vk_texture.py` | Texture cache key folding and sRGB / UNORM twin sharing in runtime/gfx/vk/tex/vk_texture.c (key_format, make_key, same_but_swizzle), together with entry_of (vk_tex_alias.c) and slot_resolve (vk_tex_slots.c), cut from the real sources with the texture hash tables scripted: |

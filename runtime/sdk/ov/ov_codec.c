@@ -283,7 +283,6 @@ static void ov_pool_size(Cpu *c) {
     uint64_t n = arg_x(c, 3) ? arg_x(c, 3) : 1;
     *(uint64_t *)arg_p(c, 0) = ((uint64_t)p->w * p->h * 3 / 2 + 0xfff) / 0x1000 * 0x1000 * n;
     *(uint64_t *)arg_p(c, 1) = 0x1000;
-    mem_mark(arg_x(c, 0), 8), mem_mark(arg_x(c, 1), 8);
     ret_x(c, 0);
 }
 // Result InitializeDecoderImagePool(PoolType *, void *mem, size_t, const Preference &, unsigned count, CodecMode)
@@ -292,7 +291,6 @@ static void ov_pool_init(Cpu *c) {
     const Pref *p = arg_p(c, 3);
     memset(o, 0, 0x20);
     memcpy(o, &p->w, 2), memcpy(o + 2, &p->h, 2);
-    mem_mark((uint64_t)(uintptr_t)o, 0x20);
     rt_log("codec: image pool %p %ux%u format %u mode %u count %u", (void *)o, p->w, p->h, p->format, p->mode,
            (unsigned)arg_x(c, 4));
     ret_x(c, 0);
@@ -365,7 +363,6 @@ static void ov_read_nv12(Cpu *c) {
 static void ov_vp9_work(Cpu *c) {
     *(uint64_t *)arg_p(c, 0) = 0x1000;
     *(uint64_t *)arg_p(c, 1) = 0x1000;
-    mem_mark(arg_x(c, 0), 8), mem_mark(arg_x(c, 1), 8);
     ret_x(c, 0);
 }
 static void vp9_init(Cpu *c, uint8_t *o, uint32_t w, uint32_t h) {
@@ -382,7 +379,6 @@ static void vp9_init(Cpu *c, uint8_t *o, uint32_t w, uint32_t h) {
     if (!(d->thread = plat_thread_new(dec_main, d, "vp9 decode"))) rt_fatal("codec: cannot start the decoder thread");
     uint32_t magic = DEC_MAGIC;
     memcpy(o + 8, &magic, 4), memcpy(o + 12, &d->id, 4);
-    mem_mark((uint64_t)(uintptr_t)(o + 8), 8);
     rt_log("codec: VP9 decoder %u (%ux%u) on the host", d->id, w, h);
 }
 // Result InitializeVp9Decoder(Vp9DecoderType *, void *work, size_t, size_t, u16 w, u16 h, unsigned, in, out)
@@ -407,7 +403,6 @@ static void ov_vp9_fini(Cpu *c) {
     free(d->frames);
     event_free(c, d->ready_ev);
     memset(o + 8, 0, 8);
-    mem_mark((uint64_t)(uintptr_t)(o + 8), 8);
     rt_log("codec: VP9 decoder %u finalized", d->id);
     free(d);
     skip_movie_closed();   // core/hacks/skip.c: MKW_SKIP_MOVIES stops pressing

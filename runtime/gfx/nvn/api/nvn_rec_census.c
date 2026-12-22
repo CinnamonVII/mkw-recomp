@@ -23,7 +23,7 @@
 #define RC_E 24
 typedef struct { uint64_t draws, sum, lo, hi; int n; struct { uint64_t end, draws; } e[RC_E]; } RcInfo;
 
-int nvn_rc_flag = -1;
+static int on = -1;
 static PlatMutex rc_lock = PLAT_MUTEX_INIT;
 static nvn_hmap by_handle = {.klen = 8};   // recording copy -> RcInfo (entries of freed copies stay until reused)
 static nvn_hmap by_cmd = {.klen = 8};      // command buffer recording now -> RcInfo of the recordings it called
@@ -32,14 +32,12 @@ static nvn_hmap by_cmd = {.klen = 8};      // command buffer recording now -> Rc
 static struct { uint64_t submits, dsubs, draws, lead, first, last, def_reads, def_changed, by_age[3], recs; } w;
 
 int nvn_rc_on(void) {
-    int cur = __atomic_load_n(&nvn_rc_flag, __ATOMIC_ACQUIRE);
-    if (cur < 0) {
+    if (on < 0) {
         const char *v = cfg_get("MKW_REC_CENSUS");   // a diagnosis: cfg_get, no cfg.c row
-        cur = v && *v && strcmp(v, "0");
-        if (cur) rt_log("nvn: recording census on (MKW_REC_CENSUS): lead of each submit's draws over their recording's end");
-        __atomic_store_n(&nvn_rc_flag, cur, __ATOMIC_RELEASE);
+        on = v && *v && strcmp(v, "0");
+        if (on) rt_log("nvn: recording census on (MKW_REC_CENSUS): lead of each submit's draws over their recording's end");
     }
-    return cur;
+    return on;
 }
 
 static uint64_t count_draws(const uint8_t *p) {

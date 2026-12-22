@@ -228,7 +228,6 @@ Layout *layout_get(Bindings *B);
 Layout *layout_pair(Bindings *B, Bindings *F);
 uint32_t vs_outs(const GfxShader *vs, const GfxShader *fs, GfxShaderIo io[32]);
 Pipe *pipe_find(const void *key, size_t size, uint64_t h);
-void pipe_hit_inc(void);
 Pipe *pipe_add(const void *key, size_t size, uint64_t h, VkPipeline pipeline, const Layout *l, const Bindings *B,
                       VkPipelineBindPoint bp, uint32_t vs_inputs);
 int mesh_pipe(const VkPipeState *s);

@@ -42,7 +42,6 @@ struct CbRes {
     Range *written;
     int nwritten, cwritten;
     int32_t *wslot;    // open-addressing index of written (-1 empty), 2 * cwritten slots: note_written's lookup
-    uint8_t wb_queued; // cb_done_written already queued for this command buffer's fence
 };
 
 _Thread_local CbRes *cur;
@@ -63,26 +62,23 @@ void vk_exec_cb_pools(int64_t *made, int *spare) {
     *made = __atomic_load_n(&pools_made, __ATOMIC_RELAXED), *spare = __atomic_load_n(&nspare_pool, __ATOMIC_RELAXED);
 }
 
-static void cb_done_written(void *arg) {   // completion thread, pre-release: guest-visible GPU write-backs
-    CbRes *r = arg;
-    VkGpuRange buf[256];
-    VkGpuRange *out = r->nwritten <= 256 ? buf : malloc((size_t)r->nwritten * sizeof *out);
-    if (!out) {
-        for (int i = 0; i < r->nwritten; i++)
-            if (r->written[i].own) vk_gpu_written(r->written[i].addr, r->written[i].size);
-        return;
-    }
-    int nown = 0;
-    for (int i = 0; i < r->nwritten; i++)
-        if (r->written[i].own) out[nown++] = (VkGpuRange){r->written[i].addr, r->written[i].size};
-    if (nown == 1) vk_gpu_written(out[0].addr, out[0].size);
-    else if (nown > 1) vk_gpu_written_batch(out, nown);
-    if (out != buf) free(out);
+static void written_one(void *ctx, int i) {
+    const CbRes *r = ctx;
+    if (r->written[i].own) vk_gpu_written(r->written[i].addr, r->written[i].size);
 }
 
-static void cb_done_resources(void *arg) {   // completion thread, post-release: recycle Vulkan pools/chunks and free r
+static void cb_done(void *arg) {   // completion thread
     CbRes *r = arg;
     VkCtx *c = vk_ctx();
+    // MKW_WB_PAR: a callback with enough bytes to compare shares its ranges out (vk_wb_par.c)
+    uint64_t wbytes = 0;
+    int nown = 0;
+    for (int i = 0; i < r->nwritten; i++)
+        if (r->written[i].own) wbytes += r->written[i].size, nown++;
+    if (nown >= 4 && wbytes >= (256u << 10)) vk_wb_par(r->nwritten, written_one, r);
+    else
+        for (int i = 0; i < r->nwritten; i++)
+            if (r->written[i].own) vk_gpu_written(r->written[i].addr, r->written[i].size);
     for (int i = 0; i < r->npools; i++) {
         vkResetDescriptorPool(c->device, r->pools[i], 0);
         plat_mutex_lock(&spare_lock);
@@ -106,7 +102,7 @@ CbRes *cb_res_new(VkExec *ex) {
     if (!cur) rt_fatal("vk: out of memory");
     cur_fence = ex->fence;
     memset(&B, 0, sizeof B);
-    vk_completion_add_post(ex->fence, cb_done_resources, cur);
+    vk_completion_add(ex->fence, cb_done, cur);
     return cur;
 }
 
@@ -231,10 +227,7 @@ void note_written(VkExec *ex, uint64_t addr, uint64_t size) {
     int own = vk_exec_wshare_owner(ex->fence, addr, size);   // kept either way: the lookup above skips it next time
     r->written[r->nwritten++] = (Range){addr, size, own};
     wslot_put(r, r->nwritten - 1);
-    if (own) {
-        if (!r->wb_queued) r->wb_queued = 1, vk_completion_add(ex->fence, cb_done_written, r);
-        vk_mem_gpu_pending(addr, size);
-    }
+    if (own) vk_mem_gpu_pending(addr, size);
 }
 
 void vk_exec_written_share(VkExec *ex) {

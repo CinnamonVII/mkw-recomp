@@ -87,25 +87,10 @@ static void *nvn_hm_get(nvn_hmap *m, const void *k) {
 static void nvn_hm_put(nvn_hmap *m, const void *k, void *v) {
     if (m->n < 8) memcpy(m->keys[m->n], k, m->klen), m->vals[m->n++] = v;
 }
-static void *nvn_hm_del(nvn_hmap *m, const void *k) {
-    for (int i = 0; i < m->n; i++)
-        if (!memcmp(m->keys[i], k, m->klen)) {
-            void *v = m->vals[i];
-            m->n--;
-            if (i < m->n) memcpy(m->keys[i], m->keys[m->n], m->klen), m->vals[i] = m->vals[m->n];
-            return v;
-        }
-    return NULL;
-}
-static void vk_bl_view_gone(VkImageView v) { (void)v; }
-static void vk_defer_view(VkImageView v) { (void)v; }
 typedef int PlatMutex;
 #define PLAT_MUTEX_INIT 0
-static int g_xlocks, g_slocks;
-static void plat_mutex_lock(PlatMutex *m) { (void)m; g_xlocks++; }
+static void plat_mutex_lock(PlatMutex *m) { (void)m; }
 static void plat_mutex_unlock(PlatMutex *m) { (void)m; }
-static void plat_mutex_lock_shared(PlatMutex *m) { (void)m; g_slocks++; }
-static void plat_mutex_unlock_shared(PlatMutex *m) { (void)m; }
 static const char *cfg_value(const char *k) { return getenv(k) ? getenv(k) : "full"; }
 enum { W_LISTED_R32 };
 #define warn_once(w, ...) printf("warn\n")
@@ -152,24 +137,6 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "astc-bc1")) img.format = VK_FORMAT_BC1_RGB_SRGB_BLOCK, img.astc_store = 1;
         else if (!strcmp(a, "astc-bc7")) img.format = VK_FORMAT_BC7_SRGB_BLOCK, img.astc_store = 1;
         else if (!strcmp(a, "astc-srgb")) img.format = VK_FORMAT_R8G8B8A8_SRGB, img.astc_store = 1;
-        else if (!strcmp(a, "tls")) {
-            VkImageView v1 = get_view(NULL, &img, &v, hv, rtype, 0, res_format);
-            int x1 = g_xlocks, s1 = g_slocks;
-            g_xlocks = g_slocks = 0;
-            VkImageView v2 = get_view(NULL, &img, &v, hv, rtype, 0, res_format);   // TLS hit: 0 locks
-            int x2 = g_xlocks, s2 = g_slocks;
-            memset(view_tls, 0, sizeof view_tls);
-            g_xlocks = g_slocks = 0;
-            VkImageView v3 = get_view(NULL, &img, &v, hv, rtype, 0, res_format);   // shared-lock hit: 0 exclusive locks
-            int x3 = g_xlocks, s3 = g_slocks;
-            vk_exec_image_gone(img.image);
-            uint32_t ep_after = view_epoch;
-            g_xlocks = g_slocks = 0;
-            VkImageView v4 = get_view(NULL, &img, &v, hv, rtype, 0, res_format);   // invalidated: recreated
-            printf("tls %d %d:%d %d:%d %d:%d %u %d\n",
-                   v1 == v2 && v2 == v3 && v4 != v1, x1, s1, x2, s2, x3, s3, ep_after, g_xlocks > 0);
-            return 0;
-        }
     }
     if (both) {
         VkImageView sv = get_view(NULL, &img, &v, hv, rtype, 1, res_format);
@@ -194,7 +161,6 @@ def exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
         + srccut.between(SOURCE, "typedef struct ViewNode", "// An image view of a registered texture for a shader")
         + srccut.between(SOURCE, "static int texel32(", "int vk_exec_res_numeric(")
         + srccut.function(SOURCE, "static VkImageView get_view(")
-        + srccut.function(SOURCE, "void vk_exec_image_gone(")
     )
     flags = ("-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function")
     return srccut.build(tmp_path_factory.mktemp("vk_exec_view"), HARNESS, {"view.inc": cut}, flags=flags)
@@ -271,8 +237,3 @@ def test_storage_and_sampled_views_do_not_share_cache_entry(exe: Path) -> None:
         f"view format {RGBA8} type 1 levels 0+1 layers 0+1 usage sampled",
         "handles 1 2",
     ]
-
-
-def test_get_view_uses_tls_then_shared_lock_and_invalidates_on_image_gone(exe: Path) -> None:
-    lines = view(exe, "tls").splitlines()
-    assert lines[-1] == "tls 1 1:1 0:0 0:1 2 1"

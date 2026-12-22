@@ -16,8 +16,6 @@
 #include "cfg.h"
 #include "host.h"
 #include "platform/platform.h"
-#include "vk_antilag.h"
-#include "vk_reflex_frame.h"
 
 #define WORKS 32
 #define PENDING 8
@@ -32,7 +30,6 @@ static int64_t work[WORKS];
 static unsigned work_n, lates, frames;
 
 static int jit_on(void) {
-    if (vk_al_active() || vk_rfx_active()) return 0;   // driver-level low-latency pacing owns the frame
     const char *v = cfg_value("MKW_LOW_LATENCY");   // "ab" from the environment only: the menu writes 0 or 1
     return !strcmp(v, "ab") ? rt_ab() : cfg_bool("MKW_LOW_LATENCY");
 }
@@ -45,18 +42,15 @@ void frame_jit_present(uint64_t slot, uint64_t acquired) {
 }
 
 void frame_jit_slack(uint64_t slot, int64_t slack) {
-    int drv = vk_al_active() || vk_rfx_active();
     plat_mutex_lock(&lk);
     for (unsigned i = 0; i < PENDING; i++)
         if (pend[i].slot == slot && pend[i].acquired) {
-            if (!drv) {
-                int64_t w = (int64_t)(slot - pend[i].acquired) - slack;   // acquire to GPU done
-                if (w > 0) work[work_n++ % WORKS] = w;
-            }
+            int64_t w = (int64_t)(slot - pend[i].acquired) - slack;   // acquire to GPU done
+            if (w > 0) work[work_n++ % WORKS] = w;
             pend[i].acquired = 0;
             break;
         }
-    if (!drv) lates += slack < 0, frames++;
+    lates += slack < 0, frames++;
     plat_mutex_unlock(&lk);
 }
 

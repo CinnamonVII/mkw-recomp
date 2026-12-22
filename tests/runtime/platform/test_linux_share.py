@@ -46,14 +46,7 @@ HARNESS = r"""
 #define F_SEAL_SHRINK 2
 #endif
 typedef struct { int memfd, dmabuf; uint64_t size; uint8_t *map; } PlatShared;
-typedef struct { volatile int32_t state; } PlatOnce;
-#define PLAT_ONCE_INIT {0}
 static uint8_t **at;
-static int dev = -2;
-static PlatOnce share_once = PLAT_ONCE_INIT;
-static void plat_once(PlatOnce *o, void (*fn)(void *arg), void *arg) {
-    if (!o->state) { o->state = 1; fn(arg); }
-}
 static uint64_t page;
 static uint64_t plat_page_size(void) { return page; }
 static void *plat_mem_alloc(uint64_t n) { return calloc(1, n); }
@@ -78,8 +71,7 @@ int main(int argc, char **argv) {   // HOST_PAGE_SIZE
 
 @pytest.fixture(scope="module")
 def exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    cut = (srccut.function(SOURCE, "static void share_init(") + srccut.function(SOURCE, "int plat_shared_open(") +
-           srccut.function(SOURCE, "void plat_shared_close("))
+    cut = srccut.function(SOURCE, "int plat_shared_open(") + srccut.function(SOURCE, "void plat_shared_close(")
     return srccut.build(tmp_path_factory.mktemp("share"), HARNESS, {"share.inc": cut})
 
 

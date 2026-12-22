@@ -39,8 +39,6 @@ _Thread_local int tex_excl_depth, tex_shared_depth;
 PlatOnce tex_once = PLAT_ONCE_INIT;
 nvn_hmap by_key = {.klen = sizeof(TexKey)};
 nvn_hmap by_addr = {.klen = 8};
-volatile int32_t tex_addr_buckets[TEX_BUCKETS];
-volatile int32_t tex_bound_count;
 TexSlot *tslots;   // under slots_lock
 int ntslots;
 SampSlot *sslots;   // under slots_lock
@@ -62,9 +60,6 @@ uint32_t submit_epoch = 1;   // bumped per queue submit: draw bindings check a t
 PlatMutex owned_lock = PLAT_MUTEX_INIT;
 Tex **owned;
 int nowned, cowned;
-int32_t owned_dirty_n;
-uint32_t owned_env_seq;
-uint64_t owned_env_min = UINT64_MAX, owned_env_max;
 uint64_t max_owned;   // largest storage size in owned[]
 uint64_t gpu_writes;  // GPU writes into mirrored textures so far: Tex.gpu_seq
 // Bumped whenever the entry a slot resolves to can change: an entry created or destroyed, released or taken back into
@@ -315,8 +310,6 @@ void vk_texture_shutdown(void) {
     free(tslots), free(sslots);
     tslots = NULL, sslots = NULL, ntslots = nsslots = 0, nreleased = 0, released_bytes = 0;
     rel_head = rel_tail = NULL;
-    memset((void *)tex_addr_buckets, 0, sizeof tex_addr_buckets);
-    __atomic_store_n(&tex_bound_count, 0, __ATOMIC_RELEASE);
     if (sinfo) memset(sinfo, 0, sizeof *sinfo << 20);   // no slot is registered: tokens 0
     if (schk) memset(schk, 0, sizeof *schk << 20);
     unlock_slots();

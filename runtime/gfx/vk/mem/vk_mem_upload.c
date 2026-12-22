@@ -38,7 +38,6 @@ static PlatOnce cmd_once = PLAT_ONCE_INIT;
 static VkCommandPool cmd_pool;
 static Batch open_b;
 static int open_active;
-static volatile int32_t open_flag;   // mirrors open_active for lockless vk_upload_flush_if_open
 static Batch *inflight;
 static int ninflight, cap_inflight;
 static Batch *spare;                  // completed batches whose command buffer and fence are reused
@@ -61,59 +60,19 @@ void vk_mem_grow(void **arr, int *cap, size_t elem) {
     *arr = n;
 }
 
-typedef struct { Staging *p; int n, cap; Staging inline_buf[32]; } StgDrain;
-typedef struct { Dead *p; int n, cap; Dead inline_buf[64]; } DeadDrain;
-
-static Staging *pending_stg;
-static int npending_stg, cap_pending_stg;
-
-static void stg_drain_init(StgDrain *d) { d->p = d->inline_buf, d->n = 0, d->cap = (int)(sizeof d->inline_buf / sizeof *d->inline_buf); }
-static void stg_drain_push(StgDrain *d, Staging s) {
-    if (d->n == d->cap) {
-        int ncap = d->cap * 2;
-        Staging *q = d->p == d->inline_buf ? malloc((size_t)ncap * sizeof *q) : realloc(d->p, (size_t)ncap * sizeof *q);
-        if (!q) rt_fatal("vk: out of memory (staging drain)");
-        if (d->p == d->inline_buf) memcpy(q, d->inline_buf, (size_t)d->n * sizeof *q);
-        d->p = q, d->cap = ncap;
-    }
-    d->p[d->n++] = s;
-}
-static void dead_drain_init(DeadDrain *d) { d->p = d->inline_buf, d->n = 0, d->cap = (int)(sizeof d->inline_buf / sizeof *d->inline_buf); }
-static void dead_drain_push(DeadDrain *d, Dead x) {
-    if (d->n == d->cap) {
-        int ncap = d->cap * 2;
-        Dead *q = d->p == d->inline_buf ? malloc((size_t)ncap * sizeof *q) : realloc(d->p, (size_t)ncap * sizeof *q);
-        if (!q) rt_fatal("vk: out of memory (dead drain)");
-        if (d->p == d->inline_buf) memcpy(q, d->inline_buf, (size_t)d->n * sizeof *q);
-        d->p = q, d->cap = ncap;
-    }
-    d->p[d->n++] = x;
-}
-
-static void take_pending_stg(StgDrain *out) {
-    for (int i = 0; i < npending_stg; i++) stg_drain_push(out, pending_stg[i]);
-    npending_stg = 0;
+static void free_staging(VkCtx *c, Batch *b) {
+    for (int i = 0; i < b->nstg; i++) vmaDestroyBuffer(c->vma, b->stg[i].buf, b->stg[i].alloc);
+    b->nstg = 0;
 }
 
 // Batches complete in submission order (one queue): retire from the front while their fences are signalled.
-// Retired staging buffers are handed to `out` (to destroy outside cmd_lock), or stashed in pending_stg when
-// out == NULL (vk_upload_begin, which must keep cmd_lock held).
-static void retire_take(VkCtx *c, int wait_all, StgDrain *out) {
-    if (out && npending_stg) take_pending_stg(out);
+static void retire(VkCtx *c, int wait_all) {
     int k = 0;
     for (; k < ninflight; k++) {
         Batch *b = &inflight[k];
         if (wait_all) vkWaitForFences(c->device, 1, &b->fence, VK_TRUE, UINT64_MAX);
         else if (vkGetFenceStatus(c->device, b->fence) != VK_SUCCESS) break;
-        if (out) {
-            for (int i = 0; i < b->nstg; i++) stg_drain_push(out, b->stg[i]);
-        } else {
-            for (int i = 0; i < b->nstg; i++) {
-                if (npending_stg == cap_pending_stg) vk_mem_grow((void **)&pending_stg, &cap_pending_stg, sizeof *pending_stg);
-                pending_stg[npending_stg++] = b->stg[i];
-            }
-        }
-        b->nstg = 0;
+        free_staging(c, b);
         vk_uptime_done(b->ut, b->seq, b->stg_bytes, b->texels, b->calls);
         done_seq = b->seq;
         if (nspare == cap_spare) vk_mem_grow((void **)&spare, &cap_spare, sizeof *spare);
@@ -123,42 +82,26 @@ static void retire_take(VkCtx *c, int wait_all, StgDrain *out) {
     ninflight -= k;
 }
 
-static void collect_take(VkCtx *c, StgDrain *stgs, DeadDrain *deads) {
-    retire_take(c, 0, stgs);
+static void collect_locked(VkCtx *c) {
+    retire(c, 0);
     uint64_t tl = vk_sync_part_done(), fdone = 0;
     if (c->timeline) vkGetSemaphoreCounterValue(c->device, c->timeline, &fdone);
     int k = 0;
     for (int i = 0; i < ndead; i++) {
         Dead *d = &dead[i];
         if (d->seq > done_seq || d->tl > tl || d->fence > fdone) { dead[k++] = *d; continue; }
-        dead_drain_push(deads, *d);
+        if (d->use && d->kind != DEAD_CALL)
+            vk_guard_dead(d->kind == DEAD_VIEW ? "image view" : d->kind == DEAD_BUFFER_VMA ? "buffer" : "image",
+                          d->handle, 0, d->use);
+        switch (d->kind) {
+        case DEAD_IMAGE: vkDestroyImage(c->device, (VkImage)(uintptr_t)d->handle, NULL); break;
+        case DEAD_IMAGE_VMA: vmaDestroyImage(c->vma, (VkImage)(uintptr_t)d->handle, d->alloc); break;
+        case DEAD_VIEW: vkDestroyImageView(c->device, (VkImageView)(uintptr_t)d->handle, NULL); break;
+        case DEAD_BUFFER_VMA: vmaDestroyBuffer(d->vma ? d->vma : c->vma, (VkBuffer)(uintptr_t)d->handle, d->alloc); break;
+        case DEAD_CALL: ((void (*)(void *))(uintptr_t)d->handle)((void *)d->alloc); break;
+        }
     }
     ndead = k;
-}
-
-static void destroy_drained(VkCtx *c, StgDrain *stgs, DeadDrain *deads) {
-    if (stgs) {
-        for (int i = 0; i < stgs->n; i++) vmaDestroyBuffer(c->vma, stgs->p[i].buf, stgs->p[i].alloc);
-        if (stgs->p != stgs->inline_buf) free(stgs->p);
-        stgs->p = stgs->inline_buf, stgs->n = 0;
-    }
-    if (deads) {
-        for (int i = 0; i < deads->n; i++) {
-            Dead *d = &deads->p[i];
-            if (d->use && d->kind != DEAD_CALL)
-                vk_guard_dead(d->kind == DEAD_VIEW ? "image view" : d->kind == DEAD_BUFFER_VMA ? "buffer" : "image",
-                              d->handle, 0, d->use);
-            switch (d->kind) {
-            case DEAD_IMAGE: vkDestroyImage(c->device, (VkImage)(uintptr_t)d->handle, NULL); break;
-            case DEAD_IMAGE_VMA: vmaDestroyImage(c->vma, (VkImage)(uintptr_t)d->handle, d->alloc); break;
-            case DEAD_VIEW: vkDestroyImageView(c->device, (VkImageView)(uintptr_t)d->handle, NULL); break;
-            case DEAD_BUFFER_VMA: vmaDestroyBuffer(d->vma ? d->vma : c->vma, (VkBuffer)(uintptr_t)d->handle, d->alloc); break;
-            case DEAD_CALL: ((void (*)(void *))(uintptr_t)d->handle)((void *)d->alloc); break;
-            }
-        }
-        if (deads->p != deads->inline_buf) free(deads->p);
-        deads->p = deads->inline_buf, deads->n = 0;
-    }
 }
 
 VkCommandBuffer vk_upload_begin(void) {
@@ -178,7 +121,7 @@ VkCommandBuffer vk_upload_begin(void) {
                                       .queueFamilyIndex = c->gfx_family};
         if (vkCreateCommandPool(c->device, &pi, NULL, &cmd_pool) != VK_SUCCESS) rt_fatal("vk: upload command pool");
     }
-    retire_take(c, 0, NULL);
+    retire(c, 0);
     memset(&open_b, 0, sizeof open_b);
     if (nspare && !fence_waiters) {   // a spare's fence may be one a flush waits for without cmd_lock
         Batch s = spare[--nspare];
@@ -202,33 +145,22 @@ VkCommandBuffer vk_upload_begin(void) {
     open_b.ut = vk_uptime_begin(open_b.cb);
     vk_uptime_call(open_b.ut, __builtin_return_address(0));
     open_active = 1;
-    __atomic_store_n(&open_flag, 1, __ATOMIC_RELEASE);
     return open_b.cb;
 }
 
 void vk_upload_end(void) {
-    VkCtx *c = NULL;
-    StgDrain stgs;
-    int drain = 0;
-    if (--depth == 0 && npending_stg) {
-        c = vk_ctx();
-        if (c) stg_drain_init(&stgs), take_pending_stg(&stgs), drain = 1;
-    }
+    depth--;
     plat_rmutex_unlock(&cmd_lock);
-    if (drain) destroy_drained(c, &stgs, NULL);
 }
 
 // Whether upload batch seq (vk_upload_flush's answer) is done on the GPU; no wait
 int vk_upload_done(uint64_t seq) {
     VkCtx *c = vk_ctx();
-    StgDrain stgs;
-    if (c) stg_drain_init(&stgs);
     plat_once(&cmd_once, cmd_init, NULL);
     plat_rmutex_lock(&cmd_lock);
-    if (c) retire_take(c, 0, &stgs);
+    if (c) retire(c, 0);
     int done = done_seq >= seq;
     plat_rmutex_unlock(&cmd_lock);
-    if (c) destroy_drained(c, &stgs, NULL);
     return done;
 }
 
@@ -256,14 +188,10 @@ static void wait_and_collect(VkCtx *c) {
     uint64_t parts = tl_noted;
     plat_rmutex_unlock(&cmd_lock);
     vk_sync_part_wait(parts);
-    StgDrain stgs;
-    DeadDrain deads;
-    stg_drain_init(&stgs), dead_drain_init(&deads);
     plat_rmutex_lock(&cmd_lock);
-    retire_take(c, 1, &stgs);
-    collect_take(c, &stgs, &deads);
+    retire(c, 1);
+    collect_locked(c);
     plat_rmutex_unlock(&cmd_lock);
-    destroy_drained(c, &stgs, &deads);
 }
 
 // NULL when out of memory and fatal is 0.
@@ -410,9 +338,6 @@ uint64_t vk_upload_flush(int wait) {
     if (__atomic_load_n(&cmd_lock.owner, __ATOMIC_RELAXED) != plat_thread_id()) vk_sparse_binds_now();
     plat_rmutex_lock(&cmd_lock);
     VkCtx *c = vk_ctx();
-    StgDrain stgs;
-    DeadDrain deads;
-    if (c) stg_drain_init(&stgs), dead_drain_init(&deads);
     uint64_t seq = next_seq;
     if (c && open_active) {
         vk_texpre_reads_wait();   // texture cache reads into this batch's staging (vk_texpre.c)
@@ -436,7 +361,6 @@ uint64_t vk_upload_flush(int wait) {
         if (ninflight == cap_inflight) vk_mem_grow((void **)&inflight, &cap_inflight, sizeof *inflight);
         inflight[ninflight++] = open_b;
         open_active = 0;
-        __atomic_store_n(&open_flag, 0, __ATOMIC_RELEASE);
     }
     // The wait leaves cmd_lock (unless this thread holds it further out): the replay sends every submission's uploads
     // under it (vk_sync.c), and the game's thread waiting here for a texture write-back's copies held it through the
@@ -450,25 +374,12 @@ uint64_t vk_upload_flush(int wait) {
             vkWaitForFences(c->device, 1, &f, VK_TRUE, UINT64_MAX);
             plat_rmutex_lock(&cmd_lock);
             fence_waiters--;
-            retire_take(c, 0, &stgs);
+            retire(c, 0);
         }
     }
-    // Non-waiting flushes run ~120x/s on vk replay: leave deferred dead[] destruction to vk completion
-    // (vk_mem_collect), and only retire staging here during multi-batch upload bursts.
-    #define FLUSH_RETIRE_MIN 4
-    if (c) {
-        if (wait) collect_take(c, &stgs, &deads);
-        else if (ninflight >= FLUSH_RETIRE_MIN) retire_take(c, 0, &stgs);
-    }
+    if (c) collect_locked(c);
     plat_rmutex_unlock(&cmd_lock);
-    if (c) destroy_drained(c, &stgs, wait ? &deads : NULL);
     return seq;
-}
-
-int vk_upload_flush_if_open(void) {
-    if (!__atomic_load_n(&open_flag, __ATOMIC_ACQUIRE)) return 0;
-    vk_upload_flush(0);
-    return 1;
 }
 
 static _Thread_local VmaAllocator defer_vma;   // vk_defer_buffer_in: the allocator of the buffer being deferred
@@ -539,14 +450,10 @@ void vk_mem_note_submit(uint64_t part_value) {
 void vk_mem_collect(void) {
     VkCtx *c = vk_ctx();
     if (!c) return;
-    StgDrain stgs;
-    DeadDrain deads;
-    stg_drain_init(&stgs), dead_drain_init(&deads);
     plat_once(&cmd_once, cmd_init, NULL);
     plat_rmutex_lock(&cmd_lock);
-    collect_take(c, &stgs, &deads);
+    collect_locked(c);
     plat_rmutex_unlock(&cmd_lock);
-    destroy_drained(c, &stgs, &deads);
 }
 
 uint64_t upload_batches(void) { return next_seq; }
@@ -555,19 +462,12 @@ uint64_t upload_batches(void) { return next_seq; }
 void upload_shutdown(VkCtx *c) {
     vk_texpre_shutdown();   // its writers hold staging buffers until they finish
     plat_rmutex_lock(&cmd_lock);
-    StgDrain stgs;
-    DeadDrain deads;
-    stg_drain_init(&stgs), dead_drain_init(&deads);
-    retire_take(c, 1, &stgs);
+    retire(c, 1);
     uint64_t keep = tl_noted;
     tl_noted = 0;
     for (int i = 0; i < ndead; i++) dead[i].seq = dead[i].tl = dead[i].fence = 0;   // the device is idle
-    collect_take(c, &stgs, &deads);
+    collect_locked(c);
     tl_noted = keep;
-    destroy_drained(c, &stgs, &deads);
-    free(pending_stg);
-    pending_stg = NULL;
-    npending_stg = cap_pending_stg = 0;
     for (int i = 0; i < nspare; i++) {
         vkDestroyFence(c->device, spare[i].fence, NULL);
         free(spare[i].stg);
