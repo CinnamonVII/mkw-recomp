@@ -1029,6 +1029,12 @@ static void chunk_record(int k, int t, int again) {
     vk_mem_recording(t == 0 ? P.fence : 0);   // the replay thread goes on recording the submission
     c->drops = vk_usnap_thread_drops() - d0;
     uint64_t w = kern_now_ns() - w0, m = __atomic_load_n(&P.max_work_ns, __ATOMIC_RELAXED);
+    if (w >= 50000000ull) {
+        static volatile int32_t n_slow_ch;
+        if (plat_inc32(&n_slow_ch) <= 32)
+            rt_log("perf: slow chunk %d took %.1f ms on worker %d (sub %llu, ops %llu)", k, w / 1e6, t,
+                   (unsigned long long)P.subs, (unsigned long long)(last ? P.plan_ops - c->op0 : P.ch[k + 1].op0 - c->op0));
+    }
     if (!again) c->ns = w;   // (read by the replay thread once P.ready[k] says it is recorded: cost_learn)
     __atomic_fetch_add(&P.work_ns, w, __ATOMIC_RELAXED);
     if (k < CH_STAT && !again) {   // MKW_TRACE=perf: which chunk of the submission is the long one, and when it is ready

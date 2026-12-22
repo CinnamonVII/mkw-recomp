@@ -63,22 +63,21 @@ void vk_exec_cb_pools(int64_t *made, int *spare) {
     *made = __atomic_load_n(&pools_made, __ATOMIC_RELAXED), *spare = __atomic_load_n(&nspare_pool, __ATOMIC_RELAXED);
 }
 
-static void written_one(void *ctx, int i) {
-    const CbRes *r = ctx;
-    if (r->written[i].own) vk_gpu_written(r->written[i].addr, r->written[i].size);
-}
-
 static void cb_done_written(void *arg) {   // completion thread, pre-release: guest-visible GPU write-backs
     CbRes *r = arg;
-    // MKW_WB_PAR: a callback with enough bytes to compare shares its ranges out (vk_wb_par.c)
-    uint64_t wbytes = 0;
-    int nown = 0;
-    for (int i = 0; i < r->nwritten; i++)
-        if (r->written[i].own) wbytes += r->written[i].size, nown++;
-    if (nown >= 4 && wbytes >= (256u << 10)) vk_wb_par(r->nwritten, written_one, r);
-    else
+    VkGpuRange buf[256];
+    VkGpuRange *out = r->nwritten <= 256 ? buf : malloc((size_t)r->nwritten * sizeof *out);
+    if (!out) {
         for (int i = 0; i < r->nwritten; i++)
             if (r->written[i].own) vk_gpu_written(r->written[i].addr, r->written[i].size);
+        return;
+    }
+    int nown = 0;
+    for (int i = 0; i < r->nwritten; i++)
+        if (r->written[i].own) out[nown++] = (VkGpuRange){r->written[i].addr, r->written[i].size};
+    if (nown == 1) vk_gpu_written(out[0].addr, out[0].size);
+    else if (nown > 1) vk_gpu_written_batch(out, nown);
+    if (out != buf) free(out);
 }
 
 static void cb_done_resources(void *arg) {   // completion thread, post-release: recycle Vulkan pools/chunks and free r

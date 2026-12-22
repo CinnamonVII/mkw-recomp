@@ -175,12 +175,12 @@ static void reset(void) {
 }
 
 int main(void) {
-    // 1. Two cold neighbors (4 KiB gap <= 16 KiB) merge; far pool (>16 KiB gap) and hot neighbor stay separate.
+    // 1. Two cold neighbors (4 KiB gap <= 64 KiB) merge; far pool (>64 KiB gap) and hot neighbor stay separate.
     reset();
     PoolRec p0 = {.import_lo = 0x10000, .import_hi = 0x12000};
     PoolRec p1 = {.import_lo = 0x13000, .import_hi = 0x15000};   // 4 KiB gap from p0 -> merged
     PoolRec p2 = {.import_lo = 0x16000, .import_hi = 0x18000, .shot = 5};   // hot -> separate from cold span
-    PoolRec p3 = {.import_lo = 0x30000, .import_hi = 0x32000};   // far gap -> separate
+    PoolRec p3 = {.import_lo = 0x40000, .import_hi = 0x42000};   // far gap (> 64 KiB) -> separate
     PoolRec *rs[4] = {&p3, &p1, &p2, &p0};   // unsorted input
     uint8_t trk[4] = {0};
     stamp_addr = 0x13000;   // only p1 is written
@@ -188,9 +188,25 @@ int main(void) {
     assert(q_count == 3);
     assert(q_lo[0] == 0x10000 && q_hi[0] == 0x15000 && q_peek[0] == 0);   // p0+p1 merged
     assert(q_lo[1] == 0x16000 && q_hi[1] == 0x18000 && q_peek[1] == 1);   // p2 hot
-    assert(q_lo[2] == 0x30000 && q_hi[2] == 0x32000 && q_peek[2] == 0);   // p3 far
+    assert(q_lo[2] == 0x40000 && q_hi[2] == 0x42000 && q_peek[2] == 0);   // p3 far
     assert(trk[0] && trk[1] && trk[2] && trk[3]);
     assert(p0.shist == 0 && p1.shist == 1 && p3.shist == 0 && p2.shot == 4 && s_hot_syncs == 1);
+
+    // 1b. Two hot (peek) pools separated by 192 KiB (<= 256 KiB) merge; two cold pools with 192 KiB gap do NOT.
+    reset();
+    PoolRec h0 = {.import_lo = 0x10000, .import_hi = 0x12000, .shot = 5};
+    PoolRec h1 = {.import_lo = 0x42000, .import_hi = 0x44000, .shot = 5};
+    PoolRec *hrs[2] = {&h0, &h1};
+    uint8_t htrk[2] = {0};
+    shadow_query_pools(hrs, htrk, 2, 1);
+    assert(q_count == 1 && q_lo[0] == 0x10000 && q_hi[0] == 0x44000 && q_peek[0] == 1);
+    reset();
+    PoolRec c0 = {.import_lo = 0x10000, .import_hi = 0x12000};
+    PoolRec c1 = {.import_lo = 0x42000, .import_hi = 0x44000};
+    PoolRec *crs[2] = {&c0, &c1};
+    uint8_t ctrk[2] = {0};
+    shadow_query_pools(crs, ctrk, 2, 1);
+    assert(q_count == 2);
 
     // 2. Untracked gap triggers per-pool fallback so each pool gets its own query
     reset();
@@ -229,8 +245,9 @@ typedef struct { uint64_t ssub; int stouched; } PoolRec;
 typedef struct { uint64_t lo, hi, part, fence; int merge, btried; PoolRec *pool; void *mbase; uint8_t eother; } SRange;
 
 static int any_mode = 1;
-static uint64_t s_part = 1;
+static uint64_t s_part = 1, spend_gen = 5, bases_spend_gen = 0;
 static int nspend, n_want, n_early_base, s_early_bases;
+static volatile int32_t sync_wants;
 static SRange spend[4];
 static int take_calls;
 
@@ -256,7 +273,17 @@ int main(void) {
 
     // Completes all pending bases on the early thread so the replay sync is not stalled with hundreds of MiB.
     early_bases();
-    assert(take_calls == 3 && n_want == 0 && n_early_base == 3 && s_early_bases == 3);
+    assert(take_calls == 3 && n_want == 0 && n_early_base == 3 && s_early_bases == 3 && bases_spend_gen == spend_gen);
+
+    // Yields immediately without advancing bases_spend_gen when vk replay wants shadow_lock.
+    take_calls = 0, n_early_base = 0, s_early_bases = 0, n_want = 3, bases_spend_gen = 0;
+    for (int i = 0; i < 3; i++) spend[i].btried = 0, spend[i].mbase = NULL;
+    sync_wants = 1;
+    early_bases();
+    assert(take_calls == 0 && n_want == 3 && bases_spend_gen == 0);
+    sync_wants = 0;
+    early_bases();
+    assert(take_calls == 3 && n_want == 0 && bases_spend_gen == spend_gen);
 
     puts("ok");
     return 0;

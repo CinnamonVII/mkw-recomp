@@ -677,6 +677,7 @@ void vk_exec_shadow_walk(VkExecShadow *c, const VkExec *w, int what) {
 // The census of a draw on the replay thread (a chunk thread only reads the decision). 1: the draw is skipped.
 static int shadow_note(VkExec *ex) {
     shadow_init();
+    if (shadow_mode == 1 && vk_exec_in_chunk()) return 0;
     int is_shadow = shadow_is(ex);
     if (!vk_exec_in_chunk()) {
         shadow_frame();

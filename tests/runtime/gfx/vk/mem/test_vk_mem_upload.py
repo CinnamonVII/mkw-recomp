@@ -328,6 +328,7 @@ static struct { uint64_t owner; int depth; } cmd_lock;
 static PlatOnce cmd_once;
 static Batch open_b;
 static int open_active, fence_waiters;
+static volatile int32_t open_flag;
 static Batch *inflight, *spare;
 static int ninflight, cap_inflight, nspare, cap_spare;
 static uint64_t next_seq = 1, done_seq;
@@ -409,6 +410,12 @@ int main(void) {
     assert(locked_during_destroy == 0);
     assert(ndead == 0 && destroyed_img == 2 && fence_waiters == 0);
 
+    // 4. vk_upload_flush_if_open skips when closed, flushes non-blocking and clears open_flag when open
+    open_flag = 0;
+    assert(vk_upload_flush_if_open() == 0);
+    open_flag = 1;
+    assert(vk_upload_flush_if_open() == 1);
+
     free(inflight), free(spare), free(dead);
     puts("ok");
     return 0;
@@ -419,7 +426,8 @@ int main(void) {
 def test_nonwaiting_flush_leaves_dead_for_completion_and_retires_burst_staging(tmp_path: Path) -> None:
     cuts = {
         "drain.inc": srccut.between(SOURCE, "typedef struct { Staging *p;", "VkCommandBuffer vk_upload_begin("),
-        "flush.inc": srccut.function(SOURCE, "uint64_t vk_upload_flush("),
+        "flush.inc": srccut.function(SOURCE, "uint64_t vk_upload_flush(")
+        + srccut.function(SOURCE, "int vk_upload_flush_if_open("),
     }
     exe = srccut.build(
         tmp_path, FLUSH_POLICY_HARNESS, cuts, name="flush_policy", flags=("-std=gnu11", "-Wall", "-Werror")

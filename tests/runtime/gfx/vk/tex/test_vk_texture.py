@@ -181,6 +181,7 @@ static const char *cfg_get(const char *k) { (void)k; return NULL; }
 static uint64_t gfx_frame_next(void) { return 0; }
 static void rt_log(const char *f, ...) { (void)f; }
 static void tex_gen_bump(uint64_t a) { (void)a; }
+static void tex_track_add(const Tex *e) { (void)e; }
 static void tex_pf_first_use(Tex *e, uint32_t n) { (void)e, (void)n; }
 static void rel_unlink(Tex *e) { (void)e; }
 static void destroy_idle(Tex *e) { (void)e; }

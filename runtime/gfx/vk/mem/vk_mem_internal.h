@@ -159,6 +159,10 @@ void shadow_reset(void);
 
 // vk_mem_merge.c: the shadow merged by bytes (MKW_SHADOW_MERGE), with a base copy of each written range up to MERGE_MAX
 #define MERGE_MAX (4ull << 20)
+#define LAZY_MIN (256u << 10)   // smaller ranges: two protection calls cost about what the copy did
+uint8_t *merge_base_alloc(uint64_t size);
+void merge_base_free(uint8_t *p, uint64_t size);
+void merge_base_slab_clear(void);
 uint8_t *merge_base(const PoolRec *r, uint64_t lo, uint64_t hi);
 extern uint64_t merge_over;   // shadow_lock: bytes merge_in gave to the CPU over the GPU's (MKW_SHADOW_CPU_WINS)
 uint64_t merge_in(PoolRec *r, uint64_t a, uint64_t b, uint8_t *const *bases, const uint64_t *blo, int n,
@@ -286,6 +290,7 @@ void vk_pool_census_log(void);   // vk_memory.c: the live pool records by state 
 // vk_mem_upload.c: upload batches and deferred destruction
 void vk_mem_grow(void **arr, int *cap, size_t elem);
 int dead_pending(void);
+int vk_upload_flush_if_open(void);
 uint64_t upload_batches(void);
 // vk_mem_uptime.c: MKW_UPLOAD_TIME, the GPU time of each upload batch
 int vk_uptime_begin(VkCommandBuffer cb);

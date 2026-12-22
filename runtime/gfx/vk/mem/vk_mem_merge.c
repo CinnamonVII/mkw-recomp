@@ -33,10 +33,58 @@ static int cpu_wins(void) {
     return RT_KNOB_ON(m);
 }
 
+// Bounded slab cache for small eager merge bases (<= 64 KiB): avoids malloc/free churn across tens of thousands of
+// ranges per second. Worst-case footprint: 64 * (4 + 16 + 64) KiB = 5.25 MiB.
+#define MBASE_SLAB_CAP 64
+static const uint64_t mbase_cls[3] = {4096, 16384, 65536};
+static PlatMutex mbase_slab_lock = PLAT_MUTEX_INIT;
+static uint8_t *mbase_slab[3][MBASE_SLAB_CAP];
+static int mbase_slab_n[3];
+
+static int mbase_bucket(uint64_t size) {
+    if (!size) return -1;
+    if (size <= mbase_cls[0]) return 0;
+    if (size <= mbase_cls[1]) return 1;
+    if (size <= mbase_cls[2]) return 2;
+    return -1;
+}
+
+uint8_t *merge_base_alloc(uint64_t size) {
+    int bi = mbase_bucket(size);
+    if (bi < 0) return malloc(size);
+    plat_mutex_lock(&mbase_slab_lock);
+    uint8_t *p = mbase_slab_n[bi] ? mbase_slab[bi][--mbase_slab_n[bi]] : NULL;
+    plat_mutex_unlock(&mbase_slab_lock);
+    return p ? p : malloc(mbase_cls[bi]);
+}
+
+void merge_base_free(uint8_t *p, uint64_t size) {
+    if (!p) return;
+    int bi = mbase_bucket(size);
+    if (bi < 0) { free(p); return; }
+    plat_mutex_lock(&mbase_slab_lock);
+    if (mbase_slab_n[bi] < MBASE_SLAB_CAP) {
+        mbase_slab[bi][mbase_slab_n[bi]++] = p;
+        plat_mutex_unlock(&mbase_slab_lock);
+        return;
+    }
+    plat_mutex_unlock(&mbase_slab_lock);
+    free(p);
+}
+
+void merge_base_slab_clear(void) {
+    plat_mutex_lock(&mbase_slab_lock);
+    for (int bi = 0; bi < 3; bi++) {
+        for (int i = 0; i < mbase_slab_n[bi]; i++) free(mbase_slab[bi][i]);
+        mbase_slab_n[bi] = 0;
+    }
+    plat_mutex_unlock(&mbase_slab_lock);
+}
+
 // The bytes of [lo, hi) of r's shadow, or NULL past MERGE_MAX (s_nobase counts them).
 uint8_t *merge_base(const PoolRec *r, uint64_t lo, uint64_t hi) {
     if (!r || !r->smap || lo < r->import_lo || hi > r->import_hi || hi - lo > MERGE_MAX) return NULL;
-    uint8_t *b = malloc(hi - lo);
+    uint8_t *b = merge_base_alloc(hi - lo);
     if (b) memcpy(b, r->smap + (lo - r->import_lo), hi - lo);
     return b;
 }
@@ -279,7 +327,7 @@ static void merge_back_runs(uint64_t addr, uint64_t size, const uint8_t *s, cons
 // the same write-back of its own bytes (merge_back_runs works guest page by guest page and keeps nothing across pages
 // but the run being gathered, which a slice end flushes).
 #define SLICE (128ull << 10)
-#define SLICE_MIN (512ull << 10)
+#define SLICE_MIN (256ull << 10)
 typedef struct { uint64_t addr, size; const uint8_t *s, *base; LazyBase *lazy; int cw; uint64_t off[66]; MergeStat st[65]; } SliceJob;
 
 static void slice_one(void *ctx, int i) {

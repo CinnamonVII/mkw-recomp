@@ -17,7 +17,6 @@
 // scene balanced -0.34 ms (means), -0.58 (medians) over 40 s. MKW_LAZY_BASE_CHECK=1 (diagnosis) also copies
 // every lazy base as before, keeps it with base_follow and merge_in, and counts the bytes where the two differ at the
 // write-back: the trap must give the same base (sombra-replay 4).
-#define LAZY_MIN (256u << 10)   // smaller ranges: two protection calls cost about what the copy did
 #define LAZY_MAX 64             // registered at once; more go eager (a frame takes ~12, wbc3)
 
 struct LazyBase {
@@ -161,20 +160,41 @@ int lazy_page_base(LazyBase *b, uint64_t x, const uint8_t *s, uint64_t n, uint8_
     return r;
 }
 
-// Skip up to 32 consecutive clean trapped whole pages under one shared lazy_lock acquisition.
+// Skip up to 128 consecutive clean trapped whole pages under one shared lazy_lock acquisition.
+// Uses 64-page-word and partial-word zero-bit run fast paths so large untouched ranges take one AVX2 memcmp.
 uint64_t lazy_skip_clean(LazyBase *b, uint64_t addr, const uint8_t *s, uint64_t size) {
     if (b->check || (addr & 4095) || addr < b->plo || size < 4096 || addr + 4096 > b->phi) return 0;
     uint64_t max_bytes = b->phi - addr;
     if (max_bytes > size) max_bytes = size;
-    if (max_bytes > (32ull << 12)) max_bytes = 32ull << 12;
+    if (max_bytes > (128ull << 12)) max_bytes = 128ull << 12;
     max_bytes &= ~4095ull;
     uint64_t off = 0;
     plat_mutex_lock_shared(&lazy_lock);
     while (off < max_bytes) {
         uint64_t p = addr + off;
-        if (inbuf(b, p) || memcmp(s + off, (const void *)(uintptr_t)p, 4096)) break;
+        uint64_t k = (p - b->plo) >> 12;
+        uint64_t word = b->inbuf[k >> 6];
+        unsigned bit = (unsigned)(k & 63);
+        uint64_t shifted = word >> bit;
+        uint64_t run = shifted ? (uint64_t)__builtin_ctzll(shifted) : (uint64_t)(64 - bit);
+        uint64_t rem = (max_bytes - off) >> 12;
+        if (run > rem) run = rem;
+        if (!run) break;
+        if (run >= 4) {
+            if (!memcmp(s + off, (const void *)(uintptr_t)p, run << 12)) {
+                off += run << 12;
+                continue;
+            }
+            for (uint64_t j = 0; j < run; j++) {
+                if (memcmp(s + off, (const void *)(uintptr_t)(addr + off), 4096)) goto done;
+                off += 4096;
+            }
+            goto done;
+        }
+        if (memcmp(s + off, (const void *)(uintptr_t)p, 4096)) break;
         off += 4096;
     }
+done:
     plat_mutex_unlock_shared(&lazy_lock);
     if (off) lazy_cmp_add((int64_t)(off >> 12));
     return off;

@@ -39,7 +39,10 @@
 
 #define WEAK __attribute__((weak))
 
-typedef struct { VkImage image; VkFormat format; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value, posted; } PresentJob;
+typedef struct {
+    VkImage image; VkFormat format; int w, h, has_crop, crop[4];
+    uint64_t frame, at, queued, value, posted, tex_addr, tex_size;
+} PresentJob;
 // How long the replay's submissions waited in vk_present_drain, for the present thread's periodic line.
 static uint64_t drain_ns, drain_max_ns;
 static uint32_t drain_calls, drain_long;   // drain_long: waits over 0.5 ms
@@ -48,6 +51,14 @@ static PlatMutex pl = PLAT_MUTEX_INIT;
 static PlatCond pcv = PLAT_COND_INIT;   // job queued, job taken, job submitted
 static PresentJob job;
 static int pending, busy;
+static uint64_t busy_lo, busy_hi, pend_lo, pend_hi;   // pl: guest ranges of the busy and pending present jobs
+static volatile int32_t p_active;                     // mirrors (pending || busy) for lockless present_drain_range
+
+static inline int range_overlaps(uint64_t lo, uint64_t size, uint64_t rlo, uint64_t rhi) {
+    if (!size || !rhi) return 1;
+    uint64_t hi = lo + size;
+    return hi > rlo && lo < rhi;
+}
 static PlatThread *present_thread;   // kept, not detached: vk_replay_place places it (MKW_SUBMIT_APART)
 PlatThread *vk_present_thread(void) { return present_thread; }
 
@@ -321,7 +332,11 @@ static void present_main(void *arg) {
         }
         PresentJob j = job;
         pending = 0;
+        pend_lo = pend_hi = 0;
         busy = 1;
+        busy_lo = j.tex_addr;
+        busy_hi = j.tex_size ? j.tex_addr + j.tex_size : 0;
+        __atomic_store_n(&p_active, 1, __ATOMIC_RELEASE);
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         if (flight_on) vk_thumbs_frame(j.frame);
@@ -339,6 +354,8 @@ static void present_main(void *arg) {
                                  (unsigned long long)j.frame, (unsigned long long)f, (unsigned long long)j.value);
                     plat_mutex_lock(&pl);
                     busy = 0;
+                    busy_lo = busy_hi = 0;
+                    __atomic_store_n(&p_active, pending, __ATOMIC_RELEASE);
                     plat_cond_broadcast(&pcv);
                     plat_mutex_unlock(&pl);
                     frame_jit_slack(j.at, ready_slack(j.at, f));
@@ -394,6 +411,8 @@ static void present_main(void *arg) {
                      (unsigned long long)f, (unsigned long long)j.value);
         plat_mutex_lock(&pl);
         busy = 0;
+        busy_lo = busy_hi = 0;
+        __atomic_store_n(&p_active, pending, __ATOMIC_RELEASE);
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         uint64_t t0 = kern_now_ns();
@@ -464,6 +483,27 @@ static void present_main(void *arg) {
     return;
 }
 
+static void present_drain_range(uint64_t lo, uint64_t size) {
+    if (!__atomic_load_n(&p_active, __ATOMIC_ACQUIRE)) return;
+    uint64_t p0 = perf_begin();
+    plat_mutex_lock(&pl);
+    int hit = (busy && range_overlaps(lo, size, busy_lo, busy_hi)) ||
+              (pending && range_overlaps(lo, size, pend_lo, pend_hi));
+    uint64_t t0 = hit ? kern_now_ns() : 0;
+    while ((busy && range_overlaps(lo, size, busy_lo, busy_hi)) ||
+           (pending && range_overlaps(lo, size, pend_lo, pend_hi)))
+        plat_cond_wait(&pcv, &pl);
+    plat_mutex_unlock(&pl);
+    if (t0) {
+        uint64_t d = kern_now_ns() - t0;
+        __atomic_fetch_add(&drain_ns, d, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&drain_calls, 1, __ATOMIC_RELAXED);
+        if (d > 500000) __atomic_fetch_add(&drain_long, 1, __ATOMIC_RELAXED);
+        if (d > __atomic_load_n(&drain_max_ns, __ATOMIC_RELAXED)) __atomic_store_n(&drain_max_ns, d, __ATOMIC_RELAXED);
+    }
+    perf_end(PERF_DRAIN, p0);
+}
+
 void vk_present_drain(void) {
     uint64_t p0 = perf_begin();
     plat_mutex_lock(&pl);
@@ -518,7 +558,8 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
         rt_log("vk: present of NVN format %#x (Vulkan %d) from frame %llu", t->d.format, (int)img->format,
                (unsigned long long)frame);
     PresentJob j = {.image = img->image, .format = img->format, .w = (int)img->width, .h = (int)img->height, .frame = frame,
-                    .at = at_ns, .queued = queued, .value = value};
+                    .at = at_ns, .queued = queued, .value = value,
+                    .tex_addr = (uintptr_t)t->mem, .tex_size = t->L.size};
     if (crop) {
         j.has_crop = 1;
         for (int i = 0; i < 4; i++) j.crop[i] = crop[i];
@@ -531,6 +572,9 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
     j.posted = kern_now_ns();
     job = j;
     pending = 1;
+    pend_lo = j.tex_addr;
+    pend_hi = j.tex_size ? j.tex_addr + j.tex_size : 0;
+    __atomic_store_n(&p_active, 1, __ATOMIC_RELEASE);
     plat_cond_broadcast(&pcv);
     plat_mutex_unlock(&pl);
     if (rdoc_active()) { vk_present_drain(); rdoc_after_present(frame); }
@@ -901,7 +945,10 @@ static void vk_be_pool_fini(pool_t *p) {
         dr_calls[DR_POOL_FINI]++, dr_tcalls[DR_POOL_FINI]++;
         plat_mutex_unlock(&rl);
     }
-    vk_present_drain();
+    if (p && !(p->flags & (NVN_MEMORY_POOL_FLAGS_PHYSICAL | NVN_MEMORY_POOL_FLAGS_VIRTUAL)) && p->mem && p->size)
+        present_drain_range((uintptr_t)p->mem, p->size);
+    else
+        vk_present_drain();
     vk_pool_fini(p);
 }
 // MapVirtual changes the page table at the call, as NVN does on the CPU timeline; the game remaps pages only once the

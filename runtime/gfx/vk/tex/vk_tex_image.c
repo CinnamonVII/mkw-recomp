@@ -420,6 +420,7 @@ static int astc_alpha_one(const uint8_t *p, uint64_t size, int bw, int bh) {
 #define TEX_POOL_BLOCK (256ull << 20)
 static VmaPool tex_pool;              // set once its blocks exist (tex_pool_main)
 static uint32_t tex_pool_type;
+static uint64_t tex_pool_block;
 static PlatThread *tex_pool_thread;
 static void rt_reserve_start(VkCtx *c);   // below vma_image's reserve
 static uint64_t rt_room(void);            // MiB the texture pool leaves free for the reserve
@@ -462,6 +463,7 @@ static void tex_pool_main(void *arg) {
            (plat_now_ns() - t0) / 1e6);
     if (!pool) return;
     __atomic_store_n(&tex_pool_type, type, __ATOMIC_RELAXED);
+    __atomic_store_n(&tex_pool_block, TEX_POOL_BLOCK, __ATOMIC_RELAXED);
     __atomic_store_n(&tex_pool, pool, __ATOMIC_RELEASE);
 }
 
@@ -483,18 +485,45 @@ VmaPool vk_tex_pool_handle(uint32_t *type) {
     return pool;
 }
 
+uint64_t vk_tex_pool_block_bytes(void) { return __atomic_load_n(&tex_pool_block, __ATOMIC_RELAXED); }
+
 void vk_tex_pool_start(void) {
     VkCtx *c = vk_ctx();
     const char *e = cfg_get("MKW_VK_TEX_POOL_MIN");
     if (!c) return;
     int discrete = c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-    // A value set by hand makes the pool on any GPU: the discrete GPUs' memory paths tried on an integrated one (the
-    // AMD discrete device losses of issues #4 and #5 happened with it, on a path no integrated GPU runs).
-    if (!discrete && !(e && *e)) return;
     VkDeviceSize vram = 0;
     for (uint32_t h = 0; h < c->mem_props.memoryHeapCount; h++)
         if (c->mem_props.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT && c->mem_props.memoryHeaps[h].size > vram)
             vram = c->mem_props.memoryHeaps[h].size;
+    // Large integrated GPUs (>= 3 GiB device-local heap) get an on-demand 128 MiB pool (minBlockCount = 0): zero
+    // upfront commit, no dedicated-alloc fallback stalls from VMA's default pool under pressure, and clean block reuse.
+    if (!discrete && !(e && *e)) {
+        uint64_t od_mib = vk_default_tex_pool_ondemand_mib(0, vram >> 20);
+        if (!od_mib) return;
+        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                                .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {1024, 1024, 1}, .mipLevels = 1,
+                                .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        uint32_t type = 0;
+        VmaPool pool = NULL;
+        if (vmaFindMemoryTypeIndexForImageInfo(c->vma, &ci, &ai, &type) == VK_SUCCESS) {
+            VmaPoolCreateInfo pi = {.memoryTypeIndex = type, .blockSize = od_mib << 20, .minBlockCount = 0,
+                                    .priority = 0.5f};
+            if (vmaCreatePool(c->vma, &pi, &pool) == VK_SUCCESS) {
+                __atomic_store_n(&tex_pool_type, type, __ATOMIC_RELAXED);
+                __atomic_store_n(&tex_pool_block, pi.blockSize, __ATOMIC_RELAXED);
+                __atomic_store_n(&tex_pool, pool, __ATOMIC_RELEASE);
+                rt_log("vk: texture pool: on-demand (blocks of %llu MiB, memory type %u; MKW_VK_TEX_POOL_MIN)",
+                       (unsigned long long)od_mib, type);
+            } else {
+                rt_log("vk: texture pool: on-demand creation failed for memory type %u", type);
+            }
+        }
+        return;
+    }
     int blocks = e && *e ? atoi(e) : (int)vk_default_tex_pool_blocks(discrete, vram >> 20);
     if (blocks <= 0 && !discrete) return;   // a discrete GPU's thread takes the render target reserve even without a pool
     tex_pool_thread = plat_thread_new(tex_pool_main, (void *)(intptr_t)blocks, "vk tex pool");
@@ -580,7 +609,7 @@ static VmaPool rt_pool(VkCtx *c, uint32_t type) {
         const char *e = cfg_get("MKW_VK_RT_RESERVE");
         uint64_t mib = e && *e ? strtoull(e, NULL, 10) : vk_default_rt_reserve_mib(heap_mib);
         int discrete = c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-        uint64_t block_mib = vk_default_rt_block_mib(discrete);
+        uint64_t block_mib = vk_default_rt_block_mib_for(discrete, heap_mib);
         rt_block = block_mib << 20;
         rt_blocks = (int)((mib + block_mib - 1) / block_mib);
         uint32_t aw = 0, ah = 0, lines = rt_lines(&aw, &ah);

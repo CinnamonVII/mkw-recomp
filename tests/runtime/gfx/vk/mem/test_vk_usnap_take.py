@@ -39,7 +39,9 @@ typedef struct UsnapTake UsnapTake;
 static int logged;
 static void rt_log(const char *f, ...) { (void)f; logged++; }
 static void rt_fatal(const char *f, ...) { printf("fatal %s\n", f); exit(3); }
-static int rt_knob(const char *k, const char *d) { (void)k; (void)d; return 1; }
+static int rt_knob(const char *k, const char *d) { (void)k; return atoi(d); }
+static int fake_zc = 1;
+static int vk_mem_zc_active(void) { return fake_zc; }
 static const char *cfg_get(const char *k) { return strcmp(k, "MKW_USNAP_CMP_X") ? NULL : "1"; }
 static int plat_inc32(volatile int32_t *p) { return ++*p; }
 

@@ -3,9 +3,9 @@
 // write back, so elsewhere the threads are never started. The default follows the in-run A/Bs and their inverted twins
 // on an i7-14700F with an RX 6700 XT (RADV, Linux, 21/11/2026): 4 players -2.07 / -1.68 ms a frame (~30 ms), 2 players
 // -0.05 / -1.00 (near the 60 fps cap), 1 player 0 (at the cap); RTX 3090 Linux, 3-4 players, -1.6 to -2.1 ms (#641).
-// Off below 6 cores: on a Steam Deck's 4 the threads would take the game's CPU (not measured). MKW_REPLAY_PAR, off
-// there too until its 4-core runs (08/12/2026), could not settle this one: those ran on Windows, which never writes
-// back.
+// Off below 4 cores: on 4-core APUs (Steam Deck, 0.1.26) cb_done_written averaged 0.731 ms/call single-threaded
+// (72.33 s total, 92% of all completion side effects) while sched showed 2.55/6 cores busy, so 4-5 cores use
+// 2 workers with a shorter 50 us spin to avoid burning TDP between fences; 6+ cores keep 4 workers and 200 us spin.
 // Before a fence's waiters are released the completion thread writes back what the GPU wrote into guest memory
 // (cb_done -> vk_gpu_written -> merge_back): in a 3-player race ~600 ranges and ~23 MiB a frame, 3.2 of the 3.7 ms
 // between the GPU reaching the value and the game being released (MKW_WB_CENSUS, MKW_TRACE_TL; RTX 3090, Core Ultra 7
@@ -37,6 +37,7 @@ static PlatMutex wp_lock = PLAT_MUTEX_INIT, wp_call = PLAT_MUTEX_INIT;
 static PlatCond wp_work = PLAT_COND_INIT, wp_idle = PLAT_COND_INIT;
 static WpJob *volatile wp_job;   // written under wp_lock; polled without it by spinning workers
 static int wp_threads = -1, wp_ab;
+static uint64_t wp_spin_ns = WP_SPIN_NS;
 static _Thread_local int wp_inside;
 static volatile int64_t wp_jobs, wp_items, wp_ns;
 
@@ -64,7 +65,8 @@ static void wp_main(void *arg) {
             plat_mutex_unlock(&wp_lock);
             uint64_t t0 = plat_now_ns();
             int seen = 0;
-            while (!(seen = __atomic_load_n(&wp_job, __ATOMIC_RELAXED) != j) && plat_now_ns() - t0 < WP_SPIN_NS) relax();
+            uint64_t spin = __atomic_load_n(&wp_spin_ns, __ATOMIC_RELAXED);
+            while (!(seen = __atomic_load_n(&wp_job, __ATOMIC_RELAXED) != j) && plat_now_ns() - t0 < spin) relax();
             plat_mutex_lock(&wp_lock);
             if (!seen && wp_job == j) plat_cond_wait(&wp_work, &wp_lock);
             continue;
@@ -84,7 +86,9 @@ int vk_wb_par_threads(void) {
         const char *e = cfg_get("MKW_WB_PAR");
         wp_ab = e && !strcmp(e, "ab");
         uint64_t all, first;
-        int n = wp_ab ? 4 : e && *e ? atoi(e) : plat_cpu_cores(&all, &first) >= 6 ? 4 : 0, ok = 0;
+        uint32_t cores = plat_cpu_cores(&all, &first);
+        int n = wp_ab ? 4 : e && *e ? atoi(e) : cores >= 6 ? 4 : cores >= 4 ? 2 : 0, ok = 0;
+        __atomic_store_n(&wp_spin_ns, cores >= 6 ? WP_SPIN_NS : 50000ull, __ATOMIC_RELAXED);
         if (n > WP_MAX) n = WP_MAX;
         for (int i = 0; i < n; i++) ok += plat_thread_spawn(wp_main, NULL, "vk wb par", 0);
         if (n > 0) rt_log("vk: fence write-backs on %d threads besides the completion thread%s (MKW_WB_PAR)", ok,

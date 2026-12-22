@@ -36,14 +36,17 @@ static PlatMutex fx_lock = PLAT_MUTEX_INIT;
 static uint64_t w_calls[2], w_draws[2], w_by[2][F_N], w_clean[2], w_subs;
 static int nlogged;
 
+int nvn_rf_flag = -1;
+
 int nvn_rf_on(void) {
-    static int on = -1;
-    if (on < 0) {
+    int cur = __atomic_load_n(&nvn_rf_flag, __ATOMIC_ACQUIRE);
+    if (cur < 0) {
         const char *v = cfg_get("MKW_REC_CENSUS");   // a diagnosis: cfg_get, no cfg.c row
-        on = v && !strcmp(v, "fixed");
-        if (on) rt_log("nvn: fixed-recording census on (MKW_REC_CENSUS=fixed)");
+        cur = v && !strcmp(v, "fixed");
+        if (cur) rt_log("nvn: fixed-recording census on (MKW_REC_CENSUS=fixed)");
+        __atomic_store_n(&nvn_rf_flag, cur, __ATOMIC_RELEASE);
     }
-    return on;
+    return cur;
 }
 
 static void profile(const uint8_t *p, Fixed *f) {

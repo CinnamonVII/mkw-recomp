@@ -80,6 +80,18 @@ typedef struct { samp_par p; VkSampler s, sp; uint8_t used; } SampSlot;   // s: 
 // slots_lock alone for register / sampler-slot / token-facing table work; when both tex and slots are needed
 // (by_id_locked: resolve + freshness), take tex_lock first then slots_lock (vk_texture_lock does that).
 #define AGEN_N 4096
+#define TEX_BUCKET_SHIFT 20
+#define TEX_BUCKETS 2048
+extern volatile int32_t tex_addr_buckets[TEX_BUCKETS];   // lockless 1 MiB bucket counts of live by_key entries
+extern volatile int32_t tex_bound_count;                 // lockless count of live by_key entries with bound_to != NULL
+static inline void tex_track_add(const Tex *e) {
+    __atomic_add_fetch(&tex_addr_buckets[(e->key.addr >> TEX_BUCKET_SHIFT) & (TEX_BUCKETS - 1)], 1, __ATOMIC_RELEASE);
+    if (e->bound_to) __atomic_add_fetch(&tex_bound_count, 1, __ATOMIC_RELEASE);
+}
+static inline void tex_track_sub(const Tex *e) {
+    __atomic_sub_fetch(&tex_addr_buckets[(e->key.addr >> TEX_BUCKET_SHIFT) & (TEX_BUCKETS - 1)], 1, __ATOMIC_RELEASE);
+    if (e->bound_to) __atomic_sub_fetch(&tex_bound_count, 1, __ATOMIC_RELEASE);
+}
 extern PlatMutex tex_lock;      // by_key / by_addr / Tex lifetime / uploads / release / evict / tex_gen / agen / submit_epoch
 extern PlatMutex slots_lock;    // tslots / sslots / slots_gen / samp_gen / reg_serial / sinfo / schk / samplers hashmap
 extern _Thread_local int tex_excl_depth, tex_shared_depth;
@@ -99,7 +111,15 @@ extern uint32_t submit_epoch, tex_gen, slots_gen, samp_gen, reg_serial;
 extern PlatMutex owned_lock;
 extern Tex **owned;
 extern int nowned, cowned;
+extern int32_t owned_dirty_n;
+extern uint32_t owned_env_seq;
+extern uint64_t owned_env_min, owned_env_max;
 extern uint64_t max_owned, gpu_writes, n_checks;
+
+static inline void tex_set_gpu_dirty(Tex *e, uint8_t v) {
+    uint8_t prev = __atomic_exchange_n(&e->gpu_dirty, v, __ATOMIC_ACQ_REL);
+    if (prev != v) __atomic_fetch_add(&owned_dirty_n, v ? 1 : -1, __ATOMIC_RELEASE);
+}
 extern uint32_t agen[AGEN_N];
 extern uint64_t *sinfo, *schk;
 void tex_init(void *p);

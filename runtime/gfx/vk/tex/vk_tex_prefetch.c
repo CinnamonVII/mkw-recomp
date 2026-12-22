@@ -189,6 +189,7 @@ static void prefetch_one(const tex_t *t) {
         e->checked = e->seen = submit_epoch;   // not idle yet (evict_idle)
         e->next_at = NULL;
         nvn_hm_put(&by_addr, &k.addr, e);
+        tex_track_add(e);
         nvn_hm_put(&by_key, &k, e);
         tex_gen_bump(k.addr);
         e = NULL;

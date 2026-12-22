@@ -35,7 +35,8 @@ typedef struct { void *p; } PlatMutex;
 #define PLAT_MUTEX_INIT {0}
 static void plat_mutex_lock(PlatMutex *m) { (void)m; }
 static void plat_mutex_unlock(PlatMutex *m) { (void)m; }
-static void plat_mutex_lock_shared(PlatMutex *m) { (void)m; }
+static int shared_locks;
+static void plat_mutex_lock_shared(PlatMutex *m) { (void)m; shared_locks++; }
 static void plat_mutex_unlock_shared(PlatMutex *m) { (void)m; }
 static void rt_fatal(const char *fmt, ...) { (void)fmt; exit(70); }
 
@@ -99,8 +100,18 @@ int main(void) {
     CHECK(audio_tag_at(0x20400) == AUDIO_CAT_VOICES);   // 0x11800 + 0x9000 = 0x1a800: the voice is past it
     audio_tag_write(0x1a000, 0x6400, AUDIO_CAT_UNTAGGED);
     CHECK(audio_tag_at(0x20000) == AUDIO_CAT_UNTAGGED && audio_tag_at(0x20400) == AUDIO_CAT_VOICES);
+    // Lockless envelope fast-reject for untagged writes outside [tag_min, tag_max]
+    shared_locks = 0;
+    audio_tag_write(0x5000, 0x1000, AUDIO_CAT_UNTAGGED);    // ends strictly before tag_min (0x10000)
+    audio_tag_write(0x20800, 0x1000, AUDIO_CAT_UNTAGGED);   // starts at tag_max (0x20800)
+    CHECK(shared_locks == 0);
+    audio_tag_write(0x10000, 0x1, AUDIO_CAT_UNTAGGED);      // exact lower boundary overlaps -> takes shared lock
+    CHECK(shared_locks == 1);
     audio_tag_write(0x0, 0x100000, AUDIO_CAT_UNTAGGED);
     CHECK(audio_tag_count() == 0 && audio_tag_at(0x10000) == AUDIO_CAT_UNTAGGED);
+    shared_locks = 0;
+    audio_tag_write(0x10000, 0x1000, AUDIO_CAT_UNTAGGED);   // empty table: skips shared lock
+    CHECK(shared_locks == 0);
 
     // many clips: the table grows past its first allocation, and lookups stay right
     for (int i = 0; i < 1000; i++) audio_tag_write(0x100000 + (uintptr_t)i * 0x200, 0x100, i % 2 ? AUDIO_CAT_EFFECTS : AUDIO_CAT_VOICES);
@@ -128,10 +139,20 @@ int main(void) {
     // a copy carries its source's category; a copy of untagged bytes clears the destination
     audio_tag_write(0, UINTPTR_MAX, AUDIO_CAT_UNTAGGED);
     audio_tag_write(0x40000, 0x2000, AUDIO_CAT_MUSIC);
+    shared_locks = 0;
+    audio_tag_copy(0x90000, 0x70000, 0x1000);   // both src and dst outside [tag_min, tag_max]: zero locks
+    CHECK(shared_locks == 0);
+    CHECK(audio_tag_at(0x70000) == AUDIO_CAT_UNTAGGED && shared_locks == 0);
     audio_tag_copy(0x80000, 0x40000, 0x2000);
     CHECK(audio_tag_at(0x81fff) == AUDIO_CAT_MUSIC && audio_tag_copies(AUDIO_CAT_MUSIC) == 1);
     audio_tag_copy(0x80000, 0x90000, 0x1000);
     CHECK(audio_tag_at(0x80000) == AUDIO_CAT_UNTAGGED && audio_tag_at(0x81000) == AUDIO_CAT_MUSIC);
+    // Moving the sole tagged range updates the seqlock envelope so old address misses and new address hits
+    audio_tag_write(0, UINTPTR_MAX, AUDIO_CAT_UNTAGGED);
+    audio_tag_write(0x300000, 0x1000, AUDIO_CAT_VOICES);
+    shared_locks = 0;
+    CHECK(audio_tag_at(0x40000) == AUDIO_CAT_UNTAGGED && shared_locks == 0);
+    CHECK(audio_tag_at(0x300500) == AUDIO_CAT_VOICES && shared_locks == 1);
 
     // the gains follow the settings, live
     CHECK(audio_cat_gain(AUDIO_CAT_MUSIC) == 1.0f && audio_cat_gain(AUDIO_CAT_VOICES) == 1.0f);

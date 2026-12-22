@@ -40,10 +40,12 @@
 #define PRESSURE_EVERY 8
 #define PRESSURE_HIGH 90
 #define PRESSURE_LOW 80
+#define PRESSURE_LOW_IGPU 84   // Steam Deck/Z1E live working set sits ~84% of 4.5 GiB; targeting 80% caused 256+ thrash passes
 #define PRESSURE_MIN_NEED (64ull << 20)   // floor for proportional hysteresis (budget / 25)
 #define PRESSURE_RETRY 1800   // submits before scanning again after a pass that could not reach PRESSURE_LOW
 #define PRESSURE_SETTLE 600   // cooldown after a pass that did: avoids thrashing when fragmented blocks stay > 90%
 #define PRESSURE_MORE 16      // submits before continuing after a capped eviction pass (~4 frames)
+#define PRESSURE_CAPPED_BURST 4   // consecutive capped passes (~128 MiB) before backing off to PRESSURE_SETTLE
 #define PRESSURE_PASS_MAX_TEX 48              // max textures destroyed per single replay pass (no 600-tex stall waves)
 #define PRESSURE_PASS_MAX_BYTES (32ull << 20) // max MiB destroyed per single replay pass
 #define PRESSURE_LARGE_BYTES (32ull << 20)   // huge textures (e.g. 72-147 MiB arrays) whose re-upload causes 150-300 ms hitches
@@ -65,9 +67,9 @@ static uint64_t largest_device_local(const VkCtx *c) {
     return largest;
 }
 
-// Discrete 4-8 GiB GPUs (which have a dedicated 256 MiB-block tex_pool that race purges can empty).
-// Integrated GPUs have no tex_pool (textures share default blocks with buffers/sparse/RTs), so race purges
-// cannot shrink blocks there and only trigger 230-577 ms re-upload storms.
+// Discrete 4-8 GiB GPUs (256 MiB-block tex_pool) and tight 4-8 GiB integrated GPUs (on-demand 128 MiB tex_pool)
+// enable MKW_TEX_RACE_PURGE by default; tight iGPUs gate it on blocks > RP_IGPU_BLOCKS_PCT % of the budget so light
+// races skip purging while heavy ones free dead course blocks between races before spilling into type 2.
 static int tight_discrete(const VkCtx *c) {
     if (!c || c->props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) return 0;
     uint64_t largest = largest_device_local(c);
@@ -153,6 +155,7 @@ static int outside_vram(VkCtx *c, uint32_t type) {
 #define RP_FIRST_MS 6000
 #define RP_EVERY_MS 20000
 #define RP_IDLE 64
+#define RP_IGPU_BLOCKS_PCT 75
 
 static int drop_textures(VkCtx *c, uint32_t min_age, uint64_t *bytes) {
     int out = 0;
@@ -192,7 +195,7 @@ static void tex_race_purge(VkCtx *c) {
     static uint64_t due_ms, passes, n_all, bytes_all;
     if (mode < 0) {
         const char *e = cfg_get("MKW_TEX_RACE_PURGE");
-        int def = tight_discrete(c);
+        int def = tight_budget(c);
         mode = rt_knob("TEX_RACE_PURGE", def ? "1" : "0");
         if (mode) rt_log("vk: texture purge out of races %s%s (MKW_TEX_RACE_PURGE: all %d ms after a race, the idle ones "
                          "every %d ms after)", mode == 2 ? "in the B blocks" : "on",
@@ -209,6 +212,10 @@ static void tex_race_purge(VkCtx *c) {
     due_ms = now + RP_EVERY_MS;
     if (!RT_KNOB_ON(mode)) return;
     Heaps before = device_local(c);
+    if (!tight_discrete(c) && before.budget && before.blocks <= before.budget / 100 * RP_IGPU_BLOCKS_PCT) {
+        first = 0;
+        return;
+    }
     uint64_t bytes = 0;
     int all = first, out = drop_textures(c, all ? 1 : RP_IDLE, &bytes);
     first = 0;
@@ -233,6 +240,7 @@ static int pressure_packed(Heaps s, uint64_t low) {
 // PRESSURE_EVERY submits; the walk over the textures only past the line.
 void tex_pressure(void) {
     static uint32_t next_at;
+    static int capped_streak;
     static uint64_t passes, n_out, bytes_out;
     int mode;
     VkCtx *c = vk_ctx();
@@ -241,8 +249,8 @@ void tex_pressure(void) {
     uint32_t line = idle_line(c, &mode);
     if (!RT_KNOB_ON(mode) || submit_epoch % PRESSURE_EVERY || (int32_t)(submit_epoch - next_at) < 0) return;
     Heaps s = device_local(c);
-    uint64_t low = s.budget / 100 * PRESSURE_LOW;
     int discrete = c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    uint64_t low = s.budget / 100 * (discrete ? PRESSURE_LOW : PRESSURE_LOW_IGPU);
     // On integrated GPUs the driver's heap usage includes OS/desktop overhead (~305 MiB above VMA's blocks), so
     // usage > budget is permanently true; only trigger a scan without packed pressure when blocks > budget there,
     // while still prioritizing any host-spilled (away) texture first once a scan runs.
@@ -299,7 +307,19 @@ void tex_pressure(void) {
             free(cand);
         }
     }
-    next_at = submit_epoch + (capped ? PRESSURE_MORE : freed < need || (spilled && !host) ? PRESSURE_RETRY : PRESSURE_SETTLE);
+    uint32_t delay;
+    if (capped) {
+        if (++capped_streak >= PRESSURE_CAPPED_BURST) {
+            capped_streak = 0;
+            delay = PRESSURE_SETTLE;
+        } else {
+            delay = PRESSURE_MORE;
+        }
+    } else {
+        capped_streak = 0;
+        delay = freed < need || (spilled && !host) ? PRESSURE_RETRY : PRESSURE_SETTLE;
+    }
+    next_at = submit_epoch + delay;
     if (!out) return;   // the driver's usage over the budget with nothing outside VRAM: its own memory, not ours
     passes++, n_out += (uint64_t)out, bytes_out += freed + host;
     if (passes <= 8 || !(passes & (passes - 1)))

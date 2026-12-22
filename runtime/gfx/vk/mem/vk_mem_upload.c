@@ -38,6 +38,7 @@ static PlatOnce cmd_once = PLAT_ONCE_INIT;
 static VkCommandPool cmd_pool;
 static Batch open_b;
 static int open_active;
+static volatile int32_t open_flag;   // mirrors open_active for lockless vk_upload_flush_if_open
 static Batch *inflight;
 static int ninflight, cap_inflight;
 static Batch *spare;                  // completed batches whose command buffer and fence are reused
@@ -201,6 +202,7 @@ VkCommandBuffer vk_upload_begin(void) {
     open_b.ut = vk_uptime_begin(open_b.cb);
     vk_uptime_call(open_b.ut, __builtin_return_address(0));
     open_active = 1;
+    __atomic_store_n(&open_flag, 1, __ATOMIC_RELEASE);
     return open_b.cb;
 }
 
@@ -434,6 +436,7 @@ uint64_t vk_upload_flush(int wait) {
         if (ninflight == cap_inflight) vk_mem_grow((void **)&inflight, &cap_inflight, sizeof *inflight);
         inflight[ninflight++] = open_b;
         open_active = 0;
+        __atomic_store_n(&open_flag, 0, __ATOMIC_RELEASE);
     }
     // The wait leaves cmd_lock (unless this thread holds it further out): the replay sends every submission's uploads
     // under it (vk_sync.c), and the game's thread waiting here for a texture write-back's copies held it through the
@@ -460,6 +463,12 @@ uint64_t vk_upload_flush(int wait) {
     plat_rmutex_unlock(&cmd_lock);
     if (c) destroy_drained(c, &stgs, wait ? &deads : NULL);
     return seq;
+}
+
+int vk_upload_flush_if_open(void) {
+    if (!__atomic_load_n(&open_flag, __ATOMIC_ACQUIRE)) return 0;
+    vk_upload_flush(0);
+    return 1;
 }
 
 static _Thread_local VmaAllocator defer_vma;   // vk_defer_buffer_in: the allocator of the buffer being deferred

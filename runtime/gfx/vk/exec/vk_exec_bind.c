@@ -809,7 +809,14 @@ _Thread_local uint64_t br_tsc[BR_N];
 static _Thread_local int br_on;
 #define BR_MARK(i) do { if (br_on) { uint64_t t_ = plat_cycles(); br_tsc[i] += t_ - br_t; br_t = t_; } } while (0)
 
-typedef struct { VkWriteDescriptorSet w[MAX_BINDINGS]; VkDescSlot d[MAX_DESC]; VkBufferView bv[MAX_DESC]; } DrawBRA;
+typedef struct {
+    VkWriteDescriptorSet w[MAX_BINDINGS];
+    VkDescSlot d[MAX_DESC];
+    VkBufferView bv[MAX_DESC];
+    VkBuffer ubuf[MAX_DESC];
+    VkDeviceSize urange[MAX_DESC];
+    uint32_t dyn[MAX_DESC];
+} DrawBRA;
 static _Thread_local DrawBRA *dtl_bra;
 #define BRA (*dtl_bra)
 
@@ -837,9 +844,9 @@ static _Thread_local DcBound DCB;
 static VkDescriptorSet dc_bind(VkExec *ex, const VkPipeInfo *info, uint32_t s, VkDescSlot *ds, uint32_t n,
                                VkWriteDescriptorSet *w, uint32_t i0, uint32_t i1) {
     if (ru_cap) ru_note_set(info, s, ds, n, (uint32_t)(ds - BRA.d), i0, i1);
-    VkBuffer ubuf[MAX_DESC];
-    VkDeviceSize urange[MAX_DESC];
-    uint32_t dyn[MAX_DESC], ndyn = 0;
+    VkBuffer *ubuf = BRA.ubuf;
+    VkDeviceSize *urange = BRA.urange;
+    uint32_t *dyn = BRA.dyn, ndyn = 0;
     for (uint32_t i = i0, at = 0; i < i1; i++) {
         uint32_t cnt = info->bindings[i].count ? info->bindings[i].count : 1;
         if (info->bindings[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)

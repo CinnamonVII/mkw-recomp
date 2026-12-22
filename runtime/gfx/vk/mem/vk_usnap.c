@@ -127,7 +127,8 @@ uint64_t vk_usnap_ssbo_max(void) {
     static int64_t m = -1;
     if (m < 0) {
         const char *e = cfg_get("MKW_USNAP_SSBO");
-        m = e && atoi(e) > 0 ? (int64_t)atoi(e) << 10 : 0;
+        if (!e || !*e) m = vk_mem_zc_active() ? (128ll << 10) : 0;
+        else m = atoi(e) > 0 ? (int64_t)atoi(e) << 10 : 0;
         if (m > (int64_t)MAX_RANGE) m = MAX_RANGE;
         if (m) rt_log("vk_usnap: storage buffers of up to %lld KiB in the snapshot (MKW_USNAP_SSBO)", (long long)(m >> 10));
     }
@@ -142,7 +143,8 @@ uint64_t vk_usnap_vbuf_max(void) {
     static int64_t m = -1;
     if (m < 0) {
         const char *e = cfg_get("MKW_USNAP_VBUF");
-        m = e && atoi(e) > 0 ? (int64_t)atoi(e) << 10 : 0;
+        if (!e || !*e) m = vk_mem_zc_active() ? (64ll << 10) : 0;
+        else m = atoi(e) > 0 ? (int64_t)atoi(e) << 10 : 0;
         if (m > (int64_t)MAX_RANGE) m = MAX_RANGE;
         if (m) rt_log("vk_usnap: vertex buffers of up to %lld KiB in the snapshot (MKW_USNAP_VBUF)", (long long)(m >> 10));
     }

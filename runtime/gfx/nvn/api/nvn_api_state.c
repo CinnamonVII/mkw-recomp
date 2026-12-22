@@ -201,14 +201,18 @@ static void bind_buffers(const Cpu *c, uint32_t op) {   // (cmd, stage, first, n
     const NVNbufferRange *rg = arg_p(c, 4);
     stage_seen("buffer", st);
     for (int i = 0; i < n; i++) {
-        *REC_RAW(o, op, p_bind_buf) = (p_bind_buf){st, first + i, rg[i].address, rg[i].size};
+        p_bind_buf *r = REC_RAW(o, op, p_bind_buf);
+        *r = (p_bind_buf){st, first + i, rg[i].address, rg[i].size};
+        if (op == OP_BIND_SSBO) cmd_def_note(o, r);
         cmd_hw_fix(o, 20);
     }
 }
 static void bind_buffer(const Cpu *c, uint32_t op) {    // (cmd, stage, index, NVNbufferAddress address, size_t size)
     cmd_t *o = cmd_of(c);
     stage_seen("buffer", (int)arg_x(c, 1));
-    *REC_RAW(o, op, p_bind_buf) = (p_bind_buf){(int)arg_x(c, 1), (int)arg_x(c, 2), arg_x(c, 3), arg_x(c, 4)};
+    p_bind_buf *r = REC_RAW(o, op, p_bind_buf);
+    *r = (p_bind_buf){(int)arg_x(c, 1), (int)arg_x(c, 2), arg_x(c, 3), arg_x(c, 4)};
+    if (op == OP_BIND_SSBO) cmd_def_note(o, r);
     cmd_hw_fix(o, 20);
 }
 NVN_API(nvnCommandBufferBindUniformBuffer) { bind_buffer(c, OP_BIND_UBO); }
@@ -238,13 +242,22 @@ static void bind_handle_array(const Cpu *c, uint32_t op, int deferred, int wide)
                  wide && n >= 0 && n <= 32 ? 16 + 8 * (size_t)n : 0);
 }
 static void bind_one_handle(const Cpu *c, uint32_t op, size_t hw_bytes) {   // (cmd, stage, index, handle)
-    uint64_t v = arg_x(c, 3);
-    bind_handles(cmd_of(c), op, (int)arg_x(c, 1), (int)arg_x(c, 2), 1, &v, 0, hw_bytes);
+    cmd_t *o = cmd_of(c);
+    int st = (int)arg_x(c, 1);
+    stage_seen("handle", st);
+    p_bind_handles *r = (p_bind_handles *)cmd_rec_raw(o, op, offsetof(p_bind_handles, h) + 8);
+    r->stage = st;
+    r->first = (int)arg_x(c, 2);
+    r->n = 1;
+    r->pad_ = 0;
+    r->src = 0;
+    r->h[0] = arg_x(c, 3);
+    cmd_hw_fix(o, hw_bytes);
 }
 // Combined texture handles share the texture slots with separate textures (sampler id in bits 20 and up). Images
 // (writable textures): handle = texture pool index; the game does not call RegisterImage, images and textures share
 // their registration.
-NVN_API(nvnCommandBufferBindTexture) { bind_one_handle(c, OP_BIND_TEX, 0); }
+NVN_API(nvnCommandBufferBindTexture) { bind_one_handle(c, OP_BIND_TEX, 20); }
 NVN_API(nvnCommandBufferBindTextures) { bind_handle_array(c, OP_BIND_TEX, 0, 0); }
 NVN_API(nvnCommandBufferBindImage) { bind_one_handle(c, OP_BIND_IMG, 24); }
 NVN_API(nvnCommandBufferBindImages) { bind_handle_array(c, OP_BIND_IMG, 0, 1); }
@@ -388,14 +401,20 @@ NVN_API(nvnCommandBufferDispatchComputeIndirect) {
 }
 // void nvnCommandBufferClearBuffer(NVNcommandBuffer *cmd, NVNbufferAddress addr, size_t size, uint32_t value)
 NVN_API(nvnCommandBufferClearBuffer) {
-    *REC_RAW(cmd_of(c), OP_CLEAR_BUF, p_clear_buf) = (p_clear_buf){arg_x(c, 1), arg_x(c, 2), (uint32_t)arg_x(c, 3), 0};
+    cmd_t *o = cmd_of(c);
+    p_clear_buf *r = REC_RAW(o, OP_CLEAR_BUF, p_clear_buf);
+    *r = (p_clear_buf){arg_x(c, 1), arg_x(c, 2), (uint32_t)arg_x(c, 3), 0};
+    cmd_def_note(o, r);
 }
 // void nvnCommandBufferReportValue(NVNcommandBuffer *cmd, uint32_t value, NVNbufferAddress addr): the value lands when
 // the GPU reaches this point. Recorded as a 4-byte ClearBuffer, so it stays in GPU order with the ClearBuffer resets of
 // the same counter (main+0x7b9274 modes 1-3) and works in CPU-invisible pools; the CPU sees it after the fence, as a
 // counter report.
 NVN_API(nvnCommandBufferReportValue) {
-    *REC_RAW(cmd_of(c), OP_CLEAR_BUF, p_clear_buf) = (p_clear_buf){arg_x(c, 2), 4, (uint32_t)arg_x(c, 1), 0};
+    cmd_t *o = cmd_of(c);
+    p_clear_buf *r = REC_RAW(o, OP_CLEAR_BUF, p_clear_buf);
+    *r = (p_clear_buf){arg_x(c, 2), 4, (uint32_t)arg_x(c, 1), 0};
+    cmd_def_note(o, r);
 }
 // Colour reduction is a Maxwell bandwidth hint for blending into compressed targets: no effect on the result.
 // void nvnCommandBufferSetColorReductionEnable(cmd, NVNboolean enable), SetColorReductionThresholds(cmd, class, const int *)
@@ -419,12 +438,14 @@ NVN_API(nvnCommandBufferCopyBufferToTexture) {
 // void nvnCommandBufferCopyTextureToBuffer(NVNcommandBuffer *cmd, const NVNtexture *src, const NVNtextureView *view,
 // const NVNcopyRegion *region, NVNbufferAddress dst, int flags): p_copy_b2t with src = the destination address
 NVN_API(nvnCommandBufferCopyTextureToBuffer) {
-    p_copy_b2t *o = REC(cmd_of(c), OP_COPY_T2B, p_copy_b2t);
+    cmd_t *cmd = cmd_of(c);
+    p_copy_b2t *o = REC(cmd, OP_COPY_T2B, p_copy_b2t);
     o->src = arg_x(c, 4);
     o->tex = cmd_tex_pin(arg_p(c, 1));
     cmd_copy_view(&o->view, &o->has_view, arg_p(c, 2));
     o->r = *(const NVNcopyRegion *)arg_p(c, 3);
     o->flags = (int)arg_x(c, 5);
+    cmd_def_note(cmd, o);
 }
 // void nvnCommandBufferClearTexture{,ui}(NVNcommandBuffer *cmd, const NVNtexture *tex, const NVNtextureView *view,
 // const NVNcopyRegion *region, const float / uint32_t *rgba, int mask)

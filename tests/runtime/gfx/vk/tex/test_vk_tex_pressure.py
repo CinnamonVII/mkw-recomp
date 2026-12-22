@@ -57,7 +57,8 @@ static uint64_t now_ms;
 static int racing;
 static uint64_t plat_now_ms(void) { return now_ms; }
 static int race_scene_on(void) { return racing; }
-static Heaps device_local(VkCtx *c) { (void)c; Heaps h = {0}; return h; }
+static uint64_t fake_blocks, fake_budget;
+static Heaps device_local(VkCtx *c) { (void)c; Heaps h = {.blocks = fake_blocks, .budget = fake_budget}; return h; }
 static int drop_textures(VkCtx *c, uint32_t min_age, uint64_t *bytes) {
     (void)c;
     printf("drop at %llu ms: idle >= %u\n", (unsigned long long)now_ms, min_age);
@@ -91,6 +92,10 @@ int main(int argc, char **argv) {   // null | packed BLOCKS_MIB ALLOCS_MIB BUDGE
     c.mem_props.memoryHeaps[1].size = 16384ull << 20;
     if (argc > 3 && !strncmp(argv[3], "cap=", 4)) {
         c.mem_cap_mib = strtoull(argv[3] + 4, NULL, 10);
+        if (argc > 4 && !strncmp(argv[4], "blk=", 4)) {
+            fake_blocks = strtoull(argv[4] + 4, NULL, 10) << 20;
+            fake_budget = 4608ull << 20;
+        }
     } else if (argc > 3 && strcmp(argv[3], "race")) {
         c.mem_props.memoryHeapCount = 3;
         c.mem_props.memoryHeaps[2].size = strtoull(argv[3], NULL, 10) << 20;
@@ -181,6 +186,16 @@ def test_race_purge_off_by_default_elsewhere(exe: Path, monkeypatch: pytest.Monk
     r = srccut.run(exe, "1", heap, "race")
     assert r.returncode == 0, r.stderr
     assert _drops(r.stdout) == []
+
+
+@pytest.mark.parametrize(("blocks_mib", "purges"), [("3000", False), ("3600", True)])
+def test_igpu_race_purge_is_pressure_gated(
+    exe: Path, monkeypatch: pytest.MonkeyPatch, blocks_mib: str, purges: bool
+) -> None:
+    monkeypatch.delenv("MKW_TEX_RACE_PURGE", raising=False)
+    r = srccut.run(exe, "0", "6144", "cap=6912", f"blk={blocks_mib}", "race")
+    assert r.returncode == 0, r.stderr
+    assert bool(_drops(r.stdout)) == purges
 
 
 @pytest.mark.parametrize(("value", "heap", "purges"), [("0", "7910", False), ("1", "12011", True)])
@@ -286,15 +301,15 @@ def drop_exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def test_race_purge_off_by_default_on_capped_igpu(exe: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Integrated GPUs have no tex_pool, so race purge cannot shrink blocks and only causes re-upload storms."""
+    """Tight capped iGPUs enable pressure-gated race purge by default; MKW_TEX_RACE_PURGE=0 still disables it."""
     monkeypatch.delenv("MKW_TEX_RACE_PURGE", raising=False)
     r = srccut.run(exe, "0", "5572", "cap=6656", "race")
     assert r.returncode == 0, r.stderr
-    assert _drops(r.stdout) == []
-    monkeypatch.setenv("MKW_TEX_RACE_PURGE", "1")
+    assert bool(_drops(r.stdout))
+    monkeypatch.setenv("MKW_TEX_RACE_PURGE", "0")
     r2 = srccut.run(exe, "0", "5572", "cap=6656", "race")
     assert r2.returncode == 0, r2.stderr
-    assert bool(_drops(r2.stdout))
+    assert _drops(r2.stdout) == []
 
 
 def test_race_purge_keeps_gpu_written_released_textures(drop_exe: Path) -> None:
@@ -400,8 +415,8 @@ int main(void) {
     g_ctx.mem_props.memoryTypeCount = 2;
     g_ctx.mem_props.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     g_ctx.mem_props.memoryTypes[1].propertyFlags = 0;   // host-spilled
-    // budget 4437 MiB -> low 3549.6 MiB -> hyst 177 MiB; allocs 3800 > low + hyst, usage 4500 > budget (spilled)
-    g_heaps = (Heaps){4200ull << 20, 3800ull << 20, 4437ull << 20, 4500ull << 20};
+    // budget 4437 MiB -> iGPU low 84% = 3727 MiB -> hyst 177 MiB; allocs 3950 > low + hyst, usage 4500 > budget
+    g_heaps = (Heaps){4200ull << 20, 3950ull << 20, 4437ull << 20, 4500ull << 20};
     by_key.cap = 16, by_key.vals = slots;
 
     mk(0, 147, 0, 2000);   // large VRAM, age 2000 <= 4 * 1000: PROTECTED (skipped)
@@ -453,3 +468,134 @@ def test_pressure_protects_large_vram_textures_and_orders_candidates(tmp_path: P
     r = srccut.run(exe)
     assert r.returncode == 0, r.stderr
     assert r.stdout.splitlines() == ["evict 8", "evict 5", "evict 6", "evict 4", "evict 3", "evict 2"]
+
+
+BURST_HARNESS = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+enum {
+    VK_MAX_MEMORY_HEAPS = 16,
+    VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU = 1,
+    VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU = 2,
+    VK_MEMORY_HEAP_DEVICE_LOCAL_BIT = 1,
+    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 1,
+};
+
+typedef struct { uint64_t size; uint32_t flags; } VkMemoryHeap;
+typedef struct { uint32_t propertyFlags; } VkMemoryType;
+typedef struct { uint32_t deviceType; } VkPhysicalDeviceProperties;
+typedef struct {
+    uint32_t memoryHeapCount, memoryTypeCount;
+    VkMemoryHeap memoryHeaps[VK_MAX_MEMORY_HEAPS];
+    VkMemoryType memoryTypes[VK_MAX_MEMORY_HEAPS];
+} VkPhysicalDeviceMemoryProperties;
+typedef struct { VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties mem_props; uint64_t mem_cap_mib; void *vma; } VkCtx;
+typedef struct { uint64_t blocks, allocs, budget, usage; } Heaps;
+typedef void *VmaAllocation;
+typedef struct { uint64_t size; uint32_t memoryType; } VmaAllocationInfo;
+typedef struct Tex {
+    struct { uint8_t mirrored, gpu_owned; } pub;
+    VmaAllocation alloc;
+    uint32_t seen;
+    uint8_t gpu_dirty, released;
+    struct Tex *rel_prev, *rel_next;
+    int id;
+    uint64_t size;
+    uint32_t mem_type;
+} Tex;
+
+static struct { uint32_t cap, n; Tex **vals; } by_key;
+static Tex *rel_head, *rel_tail;
+static uint32_t submit_epoch = 20000;
+static VkCtx g_ctx;
+static Heaps g_heaps;
+static int g_passes;
+
+static VkCtx *vk_ctx(void) { return &g_ctx; }
+static Heaps device_local(VkCtx *c) { (void)c; return g_heaps; }
+static void tex_race_purge(VkCtx *c) { (void)c; }
+static uint32_t idle_line(const VkCtx *c, int *mode) { (void)c; *mode = 1; return 1000; }
+#define RT_KNOB_ON(mode) ((mode) == 1)
+#define rt_log(...) ((void)0)
+static void vmaGetAllocationInfo(void *vma, VmaAllocation a, VmaAllocationInfo *vi) {
+    (void)vma;
+    Tex *e = a;
+    vi->size = e->size;
+    vi->memoryType = e->mem_type;
+}
+static int tex_recreatable(const Tex *e) { return e->pub.mirrored && !e->pub.gpu_owned && !e->gpu_dirty; }
+static void destroy_idle(Tex *e) {
+    if (e->rel_prev) e->rel_prev->rel_next = e->rel_next;
+    else rel_head = e->rel_next;
+    if (e->rel_next) e->rel_next->rel_prev = e->rel_prev;
+    else rel_tail = e->rel_prev;
+    g_passes += 0;
+}
+
+#include "pressure_burst.inc"
+
+int main(void) {
+    g_ctx.vma = &g_ctx;
+    g_ctx.props.deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    g_ctx.mem_props.memoryTypeCount = 1;
+    g_ctx.mem_props.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    // 4608 MiB budget -> iGPU low 84% (3870 MiB), hyst 184 MiB. allocs 4300 triggers eviction.
+    g_heaps = (Heaps){4550ull << 20, 4300ull << 20, 4608ull << 20, 4700ull << 20};
+    by_key.cap = 0, by_key.vals = NULL;
+
+    // 10 released recreatable textures of 32 MiB each: every pass hits the 32 MiB cap
+    Tex tex[10] = {0};
+    for (int i = 0; i < 10; i++) {
+        tex[i].id = i, tex[i].alloc = &tex[i], tex[i].size = 32ull << 20;
+        tex[i].pub.mirrored = 1, tex[i].released = 1, tex[i].seen = submit_epoch - 500;
+        tex[i].rel_prev = rel_tail;
+        if (rel_tail) rel_tail->rel_next = &tex[i];
+        else rel_head = &tex[i];
+        rel_tail = &tex[i];
+    }
+
+    int evictions = 0;
+    for (int i = 0; i < 4; i++) {
+        Tex *before = rel_head;
+        tex_pressure();
+        assert(rel_head != before);
+        evictions++;
+        submit_epoch += PRESSURE_MORE;
+    }
+    // After 4 consecutive capped passes, cooldown jumps to PRESSURE_SETTLE (600 submits): no pass at +16 or +400
+    Tex *after_burst = rel_head;
+    tex_pressure();
+    assert(rel_head == after_burst);
+    submit_epoch += 400;
+    tex_pressure();
+    assert(rel_head == after_burst);
+    // Past PRESSURE_SETTLE (16 + 400 + 200 = 616 >= 600): resumes
+    submit_epoch += 200;
+    tex_pressure();
+    assert(rel_head != after_burst && evictions == 4);
+    puts("ok");
+    return 0;
+}
+"""
+
+
+def test_pressure_backs_off_after_capped_burst(tmp_path: Path) -> None:
+    text = SOURCE.read_text(encoding="utf-8")
+    defines = "".join(m.group(0) + "\n" for m in re.finditer(r"^#define PRESSURE_[^\n]*", text, re.M))
+    cut = (
+        defines
+        + srccut.function(SOURCE, "static uint32_t age_of(")
+        + srccut.between(SOURCE, "typedef struct { Tex *e;", "static int cand_cmp(")
+        + srccut.function(SOURCE, "static int cand_cmp(")
+        + srccut.function(SOURCE, "static int outside_vram(")
+        + srccut.function(SOURCE, "static int pressure_packed(")
+        + srccut.function(SOURCE, "void tex_pressure(")
+    )
+    exe = srccut.build(
+        tmp_path, BURST_HARNESS, {"pressure_burst.inc": cut}, name="burst", flags=("-std=gnu11", "-Wall", "-Werror")
+    )
+    r = srccut.run(exe)
+    assert r.returncode == 0 and r.stdout.strip() == "ok", r.stdout + r.stderr

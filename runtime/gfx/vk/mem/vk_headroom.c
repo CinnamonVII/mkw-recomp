@@ -22,9 +22,9 @@
 #include "vk_mem_internal.h"
 #include "platform/platform.h"
 
-#define HR_PERIOD_MS 500
+#define HR_PERIOD_MS 200
 #define HR_SMALL_HEAP (1ull << 30)   // VMA_SMALL_HEAP_MAX_SIZE: smaller heaps use blocks of a heap eighth
-#define HR_IGPU_RAM_AVAIL_MIB 2048.0f // drop spare blocks on UMA when system RAM headroom falls below 2 GiB
+#define HR_IGPU_RAM_AVAIL_MIB 1536.0f // drop spare blocks on UMA when system RAM headroom falls below 1.5 GiB
 
 static struct {
     int on, stop;
@@ -37,6 +37,7 @@ static struct {
     volatile int64_t made;     // blocks this thread brought in
     volatile int64_t other;    // device memory of 32 MiB or more other threads allocated (VMA blocks, large dedicated)
     VmaAllocation anchor[64]; // per memory type: the allocation that keeps the newest spare block from being deleted
+    VmaAllocation tex_anchor; // keeps the newest spare block of the custom texture pool alive
 } H;
 
 static void VKAPI_PTR on_allocate(VmaAllocator a, uint32_t type, VkDeviceMemory m, VkDeviceSize size, void *user) {
@@ -86,20 +87,29 @@ static int vram_tight(const VkCtx *c) {
 // into system memory. VRAM keeps half a block too: the spare one then takes any allocation VMA places in blocks.
 static VkDeviceSize anchor_size(const VkCtx *c, uint32_t type, VkDeviceSize block) {
     int host = (c->mem_props.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
-    int small = c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && host &&
-                !__atomic_load_n(&shadow_live, __ATOMIC_RELAXED) && !vram_tight(c);
+    // With zero-copy pools (shadow_live == 0), integrated GPUs also avoid holding 256 MiB spare blocks of type 5/3.
+    int small = host && !__atomic_load_n(&shadow_live, __ATOMIC_RELAXED) && !vram_tight(c);
     return small ? block / 16 : block / 2;
 }
 
+static int igpu_ram_ok(const VkCtx *c) {
+    if (c->props.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) return 1;
+    float used_mb = -1.0f, total_mb = -1.0f, proc_mb = -1.0f;
+    plat_mem_info(&used_mb, &total_mb, &proc_mb);
+    return !(total_mb > 0.0f && used_mb >= 0.0f && total_mb - used_mb < HR_IGPU_RAM_AVAIL_MIB);
+}
+
 static int room(const VkCtx *c, uint32_t type, VkDeviceSize block) {
-    // On UMA/integrated GPUs all heaps share physical RAM: holding spare blocks while system RAM or device-local
-    // memory is tight pins RAM, triggers 70-92 ms vkAllocateMemory stalls, and pushes the guest heap into swap.
+    // On UMA/integrated GPUs all heaps share physical RAM: drop spare blocks when system RAM is tight, and drop
+    // device-local host-visible BAR anchors when device-local VRAM is tight. Non-device-local host spill (type 2 on
+    // heap 0) still gets pre-allocated against its own heap budget so VRAM overflow does not stall vk replay for 1+ s.
     if (c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
-        float used_mb = -1.0f, total_mb = -1.0f, proc_mb = -1.0f;
-        plat_mem_info(&used_mb, &total_mb, &proc_mb);
-        if (total_mb > 0.0f && used_mb >= 0.0f && total_mb - used_mb < HR_IGPU_RAM_AVAIL_MIB) return 0;
-        int host = (c->mem_props.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
-        if (host && vram_tight(c)) return 0;
+        if (!igpu_ram_ok(c)) return 0;
+        VkMemoryPropertyFlags f = c->mem_props.memoryTypes[type].propertyFlags;
+        int host = (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+        int dev_local = (c->mem_props.memoryHeaps[c->mem_props.memoryTypes[type].heapIndex].flags &
+                         VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+        if (host && dev_local && vram_tight(c)) return 0;
     }
     VmaBudget b[VK_MAX_MEMORY_HEAPS];
     vmaGetHeapBudgets(c->vma, b);
@@ -110,6 +120,50 @@ static int room(const VkCtx *c, uint32_t type, VkDeviceSize block) {
 static void drop_anchor(const VkCtx *c, uint32_t type) {
     if (H.anchor[type]) vmaFreeMemory(c->vma, H.anchor[type]);
     H.anchor[type] = NULL;
+}
+
+static void drop_tex_anchor(const VkCtx *c) {
+    if (H.tex_anchor) vmaFreeMemory(c->vma, H.tex_anchor);
+    H.tex_anchor = NULL;
+}
+
+static int tex_pool_room(const VkCtx *c, uint32_t type, VkDeviceSize block) {
+    if (!igpu_ram_ok(c)) return 0;
+    VmaBudget b[VK_MAX_MEMORY_HEAPS];
+    vmaGetHeapBudgets(c->vma, b);
+    const VmaBudget *h = &b[c->mem_props.memoryTypes[type].heapIndex];
+    return h->budget && h->usage + block <= h->budget / 100 * 92;
+}
+
+static void top_up_tex_pool(const VkCtx *c) {
+    uint32_t type = 0;
+    VmaPool tp = vk_tex_pool_handle(&type);
+    VkDeviceSize block = vk_tex_pool_block_bytes();
+    if (!tp || !block) return;
+    if (!tex_pool_room(c, type, block)) {
+        drop_tex_anchor(c);
+        return;
+    }
+    VmaStatistics st = {0};
+    vmaGetPoolStatistics(c->vma, tp, &st);
+    if (st.blockBytes > st.allocationBytes && st.blockBytes - st.allocationBytes >= block) return;
+    VkMemoryRequirements req = {.size = block / 2, .alignment = 256, .memoryTypeBits = 1u << type};
+    VmaAllocationCreateInfo ai = {.pool = tp};
+    VmaAllocation a;
+    int64_t before = H.made;
+    if (vmaAllocateMemory(c->vma, &req, &ai, &a, NULL) != VK_SUCCESS) return;
+    if (H.made == before) {
+        vmaFreeMemory(c->vma, a);
+        return;
+    }
+    drop_tex_anchor(c);
+    H.tex_anchor = a;
+    static volatile int32_t logged;
+    VmaAllocationInfo2 info;
+    vmaGetAllocationInfo2(c->vma, a, &info);
+    if (plat_inc32(&logged) <= 32)
+        rt_log("vk: headroom: a %.0f MiB texture-pool block of memory type %u allocated ahead (anchor %.0f MiB; %lld "
+               "so far)", (double)info.blockSize / 1048576.0, type, (double)req.size / 1048576.0, (long long)H.made);
 }
 
 static void top_up(const VkCtx *c, uint32_t type) {
@@ -146,18 +200,24 @@ static void headroom_main(void *arg) {
     plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
     uint64_t watch = 0;   // memory types seen so far
     for (;;) {
-        if (watch) plat_event_wait_ns(&H.ev, (uint64_t)HR_PERIOD_MS * 1000000u);
+        uint32_t tp_type = 0;
+        if (watch || vk_tex_pool_handle(&tp_type)) plat_event_wait_ns(&H.ev, (uint64_t)HR_PERIOD_MS * 1000000u);
         else plat_event_wait(&H.ev);
         watch |= (uint64_t)plat_xchg64(&H.types, 0);
         plat_mutex_lock(&H.lock);
         const VkCtx *c = H.stop ? NULL : vk_ctx();
         for (uint32_t t = 0; c && t < c->mem_props.memoryTypeCount && t < 64; t++)
             if (watch >> t & 1) top_up(c, t);
-        if (plat_xchg32(&H.drop, 0) && c)   // after the top-ups: a block they made goes too
+        if (c) top_up_tex_pool(c);
+        if (plat_xchg32(&H.drop, 0) && c) {   // after the top-ups: a block they made goes too
             for (uint32_t t = 0; t < 64; t++) drop_anchor(c, t);
+            drop_tex_anchor(c);
+        }
         int stop = H.stop;
-        if (stop && (c = vk_ctx()))
+        if (stop && (c = vk_ctx())) {
             for (uint32_t t = 0; t < 64; t++) drop_anchor(c, t);
+            drop_tex_anchor(c);
+        }
         plat_mutex_unlock(&H.lock);
         if (stop) return;
     }
@@ -178,6 +238,7 @@ void vk_headroom_stop(void) {
     H.stop = 1;
     const VkCtx *c = vk_ctx();
     for (uint32_t t = 0; c && t < 64; t++) drop_anchor(c, t);
+    if (c) drop_tex_anchor(c);
     plat_mutex_unlock(&H.lock);
     plat_event_set(&H.ev);
 }

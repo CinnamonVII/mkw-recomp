@@ -40,7 +40,7 @@ static PlatMutex g_lock = PLAT_MUTEX_INIT;
 // with its thread, the first 8 and then every power of two.
 static VKAPI_ATTR VkResult VKAPI_CALL timed_alloc(VkDevice d, const VkMemoryAllocateInfo *info,
                                                   const VkAllocationCallbacks *cb, VkDeviceMemory *mem) {
-    static int64_t n_slow, ns_all, bytes_all;
+    static int64_t n_slow, n_very_slow, ns_all, bytes_all;
     // With VK_EXT_memory_priority on, VMA chains the priority its create info holds to every dedicated allocation and
     // every block of a pool, and one that asks for none holds 0.0: the first memory the driver would move out of VRAM.
     // Back to Vulkan's default 0.5, which every block had before (vk_mem_prio.c: never 0.0). The chain is VMA's own,
@@ -56,14 +56,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL timed_alloc(VkDevice d, const VkMemoryAllo
     int64_t all = plat_add64(&ns_all, dt), bytes = plat_add64(&bytes_all, (int64_t)info->allocationSize);
     if (dt >= 5000000) {
         int64_t k = plat_inc64(&n_slow);
-        char name[32] = "";
+        int64_t vk = dt >= 50000000 ? plat_inc64(&n_very_slow) : 0;
+        if (k <= 8 || !(k & (k - 1)) || (vk > 0 && vk <= 64)) {
+            char name[32] = "";
 #ifndef _WIN32
-        pthread_getname_np(pthread_self(), name, sizeof name);
+            pthread_getname_np(pthread_self(), name, sizeof name);
 #endif
-        if (k <= 8 || !(k & (k - 1)))
             rt_log("vk: vkAllocateMemory of %.1f MiB (type %u) took %.1f ms on thread %u %s (%lld slow; %.0f ms for "
                    "%.0f MiB in all so far)", info->allocationSize / 1048576.0, info->memoryTypeIndex, dt / 1e6,
                    plat_thread_id(), name, (long long)k, all / 1e6, bytes / 1048576.0);
+        }
     }
     return r;
 }
@@ -785,6 +787,8 @@ static int create_device(void) {
     }
     vk_caps_init(&g_vk);
 
+    VkPhysicalDeviceProperties dp;
+    vkGetPhysicalDeviceProperties(g_vk.phys, &dp);
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.device, .instance = g_vk.instance,
                                  .vulkanApiVersion = VK_API_VERSION_1_3,
                                  .flags = (g_vk.has_buffer_device_address ? VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT : 0) |
@@ -800,8 +804,6 @@ static int create_device(void) {
     // starting the game from its folder has no script to set it. 0 lifts it. On a discrete GPU it caps the VRAM heaps
     // alone: split with the host heap too, a player's 6400 left an RTX 2070 SUPER 1 040 MiB of its 8 GB (#28).
     VkDeviceSize limits[VK_MAX_MEMORY_HEAPS];
-    VkPhysicalDeviceProperties dp;
-    vkGetPhysicalDeviceProperties(g_vk.phys, &dp);
     const char *lim = cfg_get("MKW_GPU_MEM_LIMIT");
     if (lim && !mib_setting("MKW_GPU_MEM_LIMIT", lim, NULL)) lim = NULL;   // as unset: the default cap
     char lim_ram[24];

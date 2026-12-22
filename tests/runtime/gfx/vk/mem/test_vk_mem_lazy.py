@@ -49,41 +49,39 @@ static PlatMutex lazy_lock = PLAT_MUTEX_INIT;
 
 #include "lazy.inc"
 
-static _Alignas(4096) uint8_t guest[40 * 4096];
-static _Alignas(4096) uint8_t shadow[40 * 4096];
+static _Alignas(4096) uint8_t guest[140 * 4096];
+static _Alignas(4096) uint8_t shadow[140 * 4096];
 
 int main(void) {
     for (size_t i = 0; i < sizeof guest; i++) guest[i] = shadow[i] = (uint8_t)(i * 13 + 5);
-    uint64_t words = 1;
-    uint64_t inbuf_bits[1] = {0};
+    uint64_t inbuf_bits[3] = {0, 0, 0};
     uint64_t addr = (uint64_t)(uintptr_t)guest;
     LazyBase b = {.lo = addr, .hi = addr + sizeof guest, .plo = addr, .phi = addr + sizeof guest,
                   .buf = NULL, .check = NULL, .inbuf = inbuf_bits};
-    (void)words;
 
-    // 1. 40 clean trapped pages: capped to 32 pages under 1 shared lock
+    // 1. 140 clean trapped pages: capped to 128 pages (two 64-page zero words) under 1 shared lock
     g_slocks = 0;
     uint64_t s1 = lazy_skip_clean(&b, addr, shadow, sizeof shadow);
-    assert(s1 == 32 * 4096 && g_slocks == 1);
+    assert(s1 == 128 * 4096 && g_slocks == 1);
 
-    // 2. Dirty page at index 5: skips 5 clean pages, stops before page 5
-    shadow[5 * 4096] ^= 0xff;
+    // 2. Dirty page at index 37 inside first 64-page word: skips exact 37 clean pages
+    shadow[37 * 4096] ^= 0xff;
     g_slocks = 0;
     uint64_t s2 = lazy_skip_clean(&b, addr, shadow, sizeof shadow);
-    assert(s2 == 5 * 4096 && g_slocks == 1);
+    assert(s2 == 37 * 4096 && g_slocks == 1);
 
     // 3. First page dirty: returns 0 and does NOT increment s_lazy_cmp (avoids double-counting with lazy_page_base)
     g_slocks = 0;
-    uint64_t s3 = lazy_skip_clean(&b, addr + 5 * 4096, shadow + 5 * 4096, 4 * 4096);
+    uint64_t s3 = lazy_skip_clean(&b, addr + 37 * 4096, shadow + 37 * 4096, 8 * 4096);
     assert(s3 == 0 && g_slocks == 1);
 
-    // 4. inbuf page at index 2: stops before page 2
-    set_inbuf(&b, addr + 2 * 4096);
+    // 4. Starting mid-word past dirty page (page 38..63 clean + page 64..70 clean): skips across word boundary
+    set_inbuf(&b, addr + 70 * 4096);
     g_slocks = 0;
-    uint64_t s4 = lazy_skip_clean(&b, addr, shadow, 4 * 4096);
-    assert(s4 == 2 * 4096 && g_slocks == 1);
+    uint64_t s4 = lazy_skip_clean(&b, addr + 38 * 4096, shadow + 38 * 4096, 60 * 4096);
+    assert(s4 == 32 * 4096 && g_slocks == 1);
 
-    // 5. lazy_log sums 32 + 5 + 0 + 2 = 39 pages across stripes (and resets)
+    // 5. lazy_log sums 128 + 37 + 0 + 32 = 197 pages across stripes (and resets)
     lazy_log();
     return 0;
 }
@@ -104,4 +102,4 @@ def test_lazy_skip_clean_batches_under_one_lock_and_stripes_count(tmp_path: Path
     )
     r = srccut.run(exe)
     assert r.returncode == 0, r.stderr
-    assert "39 pages compared with guest memory at the write-back" in r.stdout
+    assert "197 pages compared with guest memory at the write-back" in r.stdout

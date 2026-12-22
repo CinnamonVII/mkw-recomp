@@ -49,6 +49,9 @@ static char loose_root[2048];   // the loose folder or the package (load_loose_i
 static char mount_name[32];
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static uint64_t handles[NH];         // file index + 1; 0 is free
+static uint32_t free_handles[NH], free_top, next_handle = 1;   // O(1) free-handle stack under lock
+static uint32_t *name_ht;            // open-addressing FNV-1a index over immutable RomFS entries (idx + 1, 0 empty)
+static uint64_t name_ht_mask;
 static uint32_t handle_ovl[NH];      // overlay slot + 1 of an open handle, 0 = original
 static PlatFile *handle_file[NH];    // the handle's open file: an overlay's, a loose file's or the shared package
 static uint64_t handle_base[NH];     // where the file starts in handle_file (a package's raw file), else 0
@@ -162,10 +165,45 @@ static size_t added_lower(const char *p) {
     return lo;
 }
 
+static uint64_t fnv1a_str(const char *s) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) h = (h ^ *p) * 0x100000001b3ull;
+    return h;
+}
+
+static void name_ht_build(void) {
+    free(name_ht);
+    name_ht = NULL;
+    name_ht_mask = 0;
+    if (!file_count || file_count >= (uint64_t)UINT32_MAX) return;
+    uint64_t cap = 16;
+    while (cap < file_count * 2) cap <<= 1;
+    uint32_t *ht = calloc((size_t)cap, sizeof *ht);
+    if (!ht) return;   // falls back to binary search
+    uint64_t mask = cap - 1;
+    for (uint64_t i = 0; i < file_count; i++) {
+        uint64_t slot = fnv1a_str(entry_name(entry(i))) & mask;
+        while (ht[slot]) slot = (slot + 1) & mask;
+        ht[slot] = (uint32_t)(i + 1);
+    }
+    name_ht = ht;
+    name_ht_mask = mask;
+}
+
 // The index of RomFS path p (an added file: file_count + k), or UINT64_MAX.
 static uint64_t file_index(const char *p) {
-    uint64_t i = lower(p);
-    if (i < file_count && !strcmp(p, entry_name(entry(i)))) return i;
+    if (name_ht) {
+        uint64_t slot = fnv1a_str(p) & name_ht_mask;
+        for (;;) {
+            uint32_t v = name_ht[slot];
+            if (!v) break;
+            if (!strcmp(p, entry_name(entry((uint64_t)v - 1)))) return (uint64_t)v - 1;
+            slot = (slot + 1) & name_ht_mask;
+        }
+    } else {
+        uint64_t i = lower(p);
+        if (i < file_count && !strcmp(p, entry_name(entry(i)))) return i;
+    }
     size_t k = added_lower(p);
     return k < nadded && !strcmp(added[k], p) ? file_count + k : UINT64_MAX;
 }
@@ -642,6 +680,7 @@ static void init_once(void *param) {
     }
     if (pack_is(src)) load_package_index(src);
     else load_loose_index(src);
+    name_ht_build();
     overlay_init();
     rt_log("RomFS ready: %llu %s %s, %zu overlays, %zu added, %.2f s", (unsigned long long)file_count,
            package ? (strcmp(pack_format(package), "nx") ? "files in the .nup package" : "files in the .nx package")
@@ -746,18 +785,18 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode) {
             rt_fatal("RomFS overlay %s is missing or changed since the start check (restart the game)", o->path);
     }
     plat_mutex_lock(&lock);
-    for (unsigned j = 1; j < NH; j++)
-        if (!handles[j]) {
-            handles[j] = i + 1;
-            handle_ovl[j] = ov;
-            handle_file[j] = f;
-            handle_base[j] = base;
-            handle_mem[j] = mem;
-            handle_cat[j] = (uint8_t)audio_cat_of_path(p);
-            *out = ROMFS_HANDLE_BASE + j;
-            plat_mutex_unlock(&lock);
-            return 0;
-        }
+    unsigned j = free_top ? free_handles[--free_top] : next_handle < NH ? next_handle++ : 0;
+    if (j) {
+        handles[j] = i + 1;
+        handle_ovl[j] = ov;
+        handle_file[j] = f;
+        handle_base[j] = base;
+        handle_mem[j] = mem;
+        handle_cat[j] = (uint8_t)audio_cat_of_path(p);
+        *out = ROMFS_HANDLE_BASE + j;
+        plat_mutex_unlock(&lock);
+        return 0;
+    }
     plat_mutex_unlock(&lock);
     rt_fatal("RomFS file handle table full (%d)", NH);
 }
@@ -845,6 +884,7 @@ void romfs_close(uint64_t h) {
     handle_file[j] = NULL;
     handle_mem[j] = NULL;
     handle_cat[j] = 0;
+    free_handles[free_top++] = (uint32_t)j;
     plat_mutex_unlock(&lock);
     if (of && !shared) plat_file_close(of);
     free(mem);

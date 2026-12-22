@@ -105,6 +105,7 @@ static void thaw_locked(uint64_t r, int why) {
 }
 
 static void untrap_range_locked(uint64_t a, uint64_t n);
+static int io_overlaps(uint64_t lo, uint64_t hi);
 
 void mem_thaw_regions_locked(uint64_t a, uint64_t n) {   // memory_int.h
     for (uint64_t r = a >> FRZ_SHIFT; n && r <= (a + n - 1) >> FRZ_SHIFT; r++) thaw_locked(r, 2);
@@ -152,6 +153,7 @@ int mem_freeze(uint64_t a) {
     plat_mutex_lock(&frz_lock);
     if (frz[r]) ok = 1;
     else if (thaw_ms[r] && (int32_t)((uint32_t)plat_now_ms() - thaw_ms[r]) < (int32_t)FRZ_HOLD_MS) ok = 0;   // |1 may be ahead
+    else if (io_overlaps(r << FRZ_SHIFT, (r + 1) << FRZ_SHIFT)) ok = 0;
     else if (freeze_locked(r)) {
         __atomic_store_n(&frz[r], 1, __ATOMIC_RELEASE);
         plat_inc32(&nfrz);
@@ -347,27 +349,63 @@ void mem_untrap(uint64_t a, uint64_t n) {
 // A file read in flight writes its buffer from the kernel, at any time until it returns: a range it covers is not
 // swapped for another mapping meanwhile, its bytes would go to the pages that left. Under frz_lock.
 #define IO_N 64
+static PlatMutex io_lock = PLAT_MUTEX_INIT;   // leaf lock after frz_lock: protects io[] and io_lost
 static struct { uint64_t lo, hi; } io[IO_N];
-static int io_lost;   // reads in flight past IO_N: no range is swapped while there are any
+static int io_lost;   // reads in flight past IO_N: no range is swapped or frozen while there are any
+
+static int io_overlaps_locked(uint64_t lo, uint64_t hi) {   // io_lock held
+    if (io_lost) return 1;
+    for (int i = 0; i < IO_N; i++)
+        if (io[i].hi > lo && io[i].lo < hi) return 1;
+    return 0;
+}
+
+static int io_overlaps(uint64_t lo, uint64_t hi) {
+    plat_mutex_lock(&io_lock);
+    int hit = io_overlaps_locked(lo, hi);
+    plat_mutex_unlock(&io_lock);
+    return hit;
+}
 
 void mem_io_begin(uint64_t a, uint64_t n) {
     mem_commit_range(a, n);
-    plat_mutex_lock(&frz_lock);
-    thaw_range_locked(a, n, 2);
+    plat_mutex_lock(&io_lock);
     int i = 0;
     while (i < IO_N && io[i].hi) i++;
     if (i < IO_N) io[i].lo = a, io[i].hi = a + n;
     else io_lost++;
-    plat_mutex_unlock(&frz_lock);
+    plat_mutex_unlock(&io_lock);
+    // Lockless fast path: avoid global frz_lock when no frozen region or trapped page overlaps [a, a + n).
+    // io[] is already registered above, so any concurrent mem_freeze()/mem_share() sees the overlap and backs off.
+    if (!n || a >= RT_ADDRESS_LIMIT) return;
+    uint64_t end = a + n < RT_ADDRESS_LIMIT ? a + n : RT_ADDRESS_LIMIT;
+    int need = 0;
+    if (__atomic_load_n(&nfrz, __ATOMIC_ACQUIRE) > 0) {
+        uint64_t r0 = a >> FRZ_SHIFT, r1 = (end - 1) >> FRZ_SHIFT;
+        for (uint64_t r = r0; r <= r1; r++)
+            if (__atomic_load_n(&frz[r], __ATOMIC_ACQUIRE)) { need = 1; break; }
+    }
+    if (!need && trapped &&
+        (__atomic_load_n(&ntrapped, __ATOMIC_ACQUIRE) > 0 ||
+         __atomic_load_n(&mem_early_pages, __ATOMIC_ACQUIRE) > 0 ||
+         mem_base_pages() > 0 || mem_spill_pages() > 0)) {
+        for (uint64_t p = a & ~(PAGE - 1); p < end; p += PAGE)
+            if (__atomic_load_n(&trapped[p / PAGE], __ATOMIC_ACQUIRE)) { need = 1; break; }
+    }
+    if (need) {
+        plat_mutex_lock(&frz_lock);
+        thaw_range_locked(a, n, 2);
+        plat_mutex_unlock(&frz_lock);
+    }
 }
 
 void mem_io_end(uint64_t a, uint64_t n) {
-    plat_mutex_lock(&frz_lock);
+    plat_mutex_lock(&io_lock);
     int i = 0;
     while (i < IO_N && !(io[i].lo == a && io[i].hi == a + n)) i++;
     if (i < IO_N) io[i].lo = io[i].hi = 0;
     else io_lost--;
-    plat_mutex_unlock(&frz_lock);
+    plat_mutex_unlock(&io_lock);
     mem_mark(a, n);   // kernel writes into guest memory bypass the lifted stores' RT_MARK (memory_marks.c)
 }
 
@@ -391,8 +429,7 @@ int mem_share(uint64_t lo, uint64_t hi, const PlatShared *s, uint64_t off) {
     if (!watched(lo, hi - lo)) return 0;
     int ok = 0;
     plat_mutex_lock(&frz_lock);
-    for (int i = 0; i < IO_N; i++)
-        if (io_lost || (io[i].hi > lo && io[i].lo < hi)) goto out;
+    if (io_overlaps(lo, hi)) goto out;
     thaw_range_locked(lo, hi - lo, 2);
     uint64_t end;
     if (plat_mem_state(lo, hi, &end) != PLAT_PROT_RW || end < hi) goto out;   // a hole or a guest protection
